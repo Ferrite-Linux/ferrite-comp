@@ -1,0 +1,11 @@
+[package]
+name = "ferrite-comp"
+description = "Ferrite's Wayland compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+smithay = { version = "0.7", default-features = false, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "renderer_gl", "use_system_lib", "wayland_frontend", "desktop"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

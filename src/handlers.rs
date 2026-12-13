@@ -1,0 +1,382 @@
+//! Wayland protocol handlers: compositor, shm, seat, data device, output,
+//! xdg-shell (windows, popups) and wlr-layer-shell (panels, wallpapers).
+
+use smithay::{
+    backend::renderer::utils::on_commit_buffer_handler,
+    delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
+    delegate_seat, delegate_shm, delegate_xdg_shell,
+    desktop::{
+        LayerSurface, PopupKind, Window, WindowSurfaceType, find_popup_root_surface,
+        get_popup_toplevel_coords, layer_map_for_output,
+    },
+    input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
+    output::Output,
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::{
+            Client, Resource,
+            protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
+        },
+    },
+    utils::Serial,
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{
+            CompositorClientState, CompositorHandler, CompositorState, get_parent,
+            is_sync_subsurface, with_states,
+        },
+        output::OutputHandler,
+        selection::{
+            SelectionHandler,
+            data_device::{
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                set_data_device_focus,
+            },
+        },
+        shell::{
+            wlr_layer::{
+                Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
+                WlrLayerShellState,
+            },
+            xdg::{
+                PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+                XdgToplevelSurfaceData,
+            },
+        },
+        shm::{ShmHandler, ShmState},
+    },
+};
+
+use crate::state::{ClientState, Ferrite};
+
+// ---------- wl_compositor / wl_shm ----------
+
+impl CompositorHandler for Ferrite {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        on_commit_buffer_handler::<Self>(surface);
+        if !is_sync_subsurface(surface) {
+            let mut root = surface.clone();
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            if let Some(window) = self
+                .space
+                .elements()
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            {
+                window.on_commit();
+            }
+        }
+        self.handle_xdg_commit(surface);
+        self.handle_layer_commit(surface);
+        self.needs_redraw = true;
+    }
+}
+
+impl BufferHandler for Ferrite {
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+
+impl ShmHandler for Ferrite {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+delegate_compositor!(Ferrite);
+delegate_shm!(Ferrite);
+
+// ---------- seat / data device / output ----------
+
+impl SeatHandler for Ferrite {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        // We always draw our own arrow, unless a client hides the pointer.
+        self.cursor_visible = !matches!(image, CursorImageStatus::Hidden);
+        self.needs_redraw = true;
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let dh = &self.display_handle;
+        let client = focused.and_then(|s| dh.get_client(s.id()).ok());
+        set_data_device_focus(dh, seat, client);
+    }
+}
+delegate_seat!(Ferrite);
+
+impl SelectionHandler for Ferrite {
+    type SelectionUserData = ();
+}
+impl DataDeviceHandler for Ferrite {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+impl ClientDndGrabHandler for Ferrite {}
+impl ServerDndGrabHandler for Ferrite {}
+delegate_data_device!(Ferrite);
+
+impl OutputHandler for Ferrite {}
+delegate_output!(Ferrite);
+
+// ---------- xdg-shell ----------
+
+impl XdgShellHandler for Ferrite {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        surface.with_pending_state(|s| {
+            s.states.set(xdg_toplevel::State::Activated);
+        });
+        let window = Window::new_wayland_window(surface);
+        self.space.map_element(window.clone(), (0, 0), true);
+        self.unplaced.push(window.clone());
+        self.focus_window(Some(window));
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.unplaced
+            .retain(|w| w.toplevel().is_some_and(|t| t != &surface));
+        let next = self
+            .space
+            .elements()
+            .rev()
+            .find(|w| w.toplevel().is_some_and(|t| t != &surface))
+            .cloned();
+        self.focus_window(next);
+        self.needs_redraw = true;
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        self.unconstrain_popup(&surface);
+        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
+    }
+
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
+        surface.with_pending_state(|state| {
+            state.geometry = positioner.get_geometry();
+            state.positioner = positioner;
+        });
+        self.unconstrain_popup(&surface);
+        surface.send_repositioned(token);
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<wl_output::WlOutput>,
+    ) {
+        let Some(output) = self.output() else { return };
+        let Some(geo) = self.space.output_geometry(&output) else {
+            return;
+        };
+        let Ok(client) = self.display_handle.get_client(surface.wl_surface().id()) else {
+            return;
+        };
+        let wl_output = output.client_outputs(&client).next();
+        surface.with_pending_state(|s| {
+            s.states.set(xdg_toplevel::State::Fullscreen);
+            s.size = Some(geo.size);
+            s.fullscreen_output = wl_output;
+        });
+        let found = self
+            .space
+            .elements()
+            .find(|w| w.toplevel() == Some(&surface))
+            .cloned();
+        if let Some(w) = found {
+            self.unplaced.retain(|u| u != &w);
+            self.space.map_element(w, geo.loc, true);
+        }
+        if surface.is_initial_configure_sent() {
+            surface.send_pending_configure();
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        surface.with_pending_state(|s| {
+            s.states.unset(xdg_toplevel::State::Fullscreen);
+            s.size = None;
+            s.fullscreen_output = None;
+        });
+        if let Some(w) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel() == Some(&surface))
+            .cloned()
+        {
+            self.unplaced.push(w);
+        }
+        surface.send_pending_configure();
+    }
+}
+delegate_xdg_shell!(Ferrite);
+
+impl Ferrite {
+    fn handle_xdg_commit(&mut self, surface: &WlSurface) {
+        let found = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
+            .cloned();
+        if let Some(window) = found {
+            let initial_configure_sent = with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .initial_configure_sent
+            });
+            if !initial_configure_sent {
+                window.toplevel().unwrap().send_configure();
+            }
+            // Center a new window once it has a size.
+            if self.unplaced.contains(&window) {
+                let size = window.geometry().size;
+                if size.w > 0 && size.h > 0 {
+                    if let Some(out) = self.output().and_then(|o| self.space.output_geometry(&o)) {
+                        let loc = (
+                            out.loc.x + (out.size.w - size.w).max(0) / 2,
+                            out.loc.y + (out.size.h - size.h).max(0) / 2,
+                        );
+                        self.space.map_element(window.clone(), loc, true);
+                    }
+                    self.unplaced.retain(|w| w != &window);
+                }
+            }
+        }
+
+        self.popups.commit(surface);
+        if let Some(PopupKind::Xdg(xdg)) = self.popups.find_popup(surface)
+            && !xdg.is_initial_configure_sent()
+        {
+            let _ = xdg.send_configure();
+        }
+    }
+
+    fn unconstrain_popup(&self, popup: &PopupSurface) {
+        let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
+            return;
+        };
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+        else {
+            return;
+        };
+        let Some(output) = self.output() else { return };
+        let (Some(out_geo), Some(win_geo)) = (
+            self.space.output_geometry(&output),
+            self.space.element_geometry(window),
+        ) else {
+            return;
+        };
+        let mut target = out_geo;
+        target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
+        target.loc -= win_geo.loc;
+        popup.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(target);
+        });
+    }
+
+    fn handle_layer_commit(&mut self, surface: &WlSurface) {
+        let Some(output) = self
+            .space
+            .outputs()
+            .find(|o| {
+                layer_map_for_output(o)
+                    .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                    .is_some()
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let initial_configure_sent = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<LayerSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .initial_configure_sent
+        });
+        let mut map = layer_map_for_output(&output);
+        map.arrange();
+        if !initial_configure_sent
+            && let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+        {
+            layer.layer_surface().send_configure();
+        }
+    }
+}
+
+// ---------- wlr-layer-shell ----------
+
+impl WlrLayerShellHandler for Ferrite {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        wl_output: Option<wl_output::WlOutput>,
+        _layer: Layer,
+        namespace: String,
+    ) {
+        let Some(output) = wl_output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .or_else(|| self.output())
+        else {
+            return;
+        };
+        let mut map = layer_map_for_output(&output);
+        if let Err(e) = map.map_layer(&LayerSurface::new(surface, namespace)) {
+            tracing::warn!("could not map layer surface: {e}");
+        }
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        for output in self.space.outputs() {
+            let mut map = layer_map_for_output(output);
+            let found = map
+                .layers()
+                .find(|l| l.layer_surface() == &surface)
+                .cloned();
+            if let Some(layer) = found {
+                map.unmap_layer(&layer);
+            }
+        }
+        self.needs_redraw = true;
+    }
+}
+delegate_layer_shell!(Ferrite);
