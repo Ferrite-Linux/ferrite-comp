@@ -4,7 +4,7 @@
 use smithay::{
     backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
-    delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_seat, delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         LayerSurface, PopupKind, Window, WindowSurfaceType, find_popup_root_surface,
         get_popup_toplevel_coords, layer_map_for_output,
@@ -12,7 +12,10 @@ use smithay::{
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
     output::Output,
     reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+            shell::server::xdg_toplevel,
+        },
         wayland_server::{
             Client, Resource,
             protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
@@ -40,7 +43,7 @@ use smithay::{
             },
             xdg::{
                 PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-                XdgToplevelSurfaceData,
+                XdgToplevelSurfaceData, decoration::XdgDecorationHandler,
             },
         },
         shm::{ShmHandler, ShmState},
@@ -142,18 +145,27 @@ impl XdgShellHandler for Ferrite {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        surface.with_pending_state(|s| {
-            s.states.set(xdg_toplevel::State::Activated);
-        });
+        if self.desktop() {
+            // Until the client says otherwise (xdg-decoration), we draw the titlebar.
+            surface.with_pending_state(|s| s.decoration_mode = Some(DecorationMode::ServerSide));
+        }
         let window = Window::new_wayland_window(surface);
         self.space.map_element(window.clone(), (0, 0), true);
         self.unplaced.push(window.clone());
+        self.windows.push(window.clone());
         self.focus_window(Some(window));
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        self.unplaced
-            .retain(|w| w.toplevel().is_some_and(|t| t != &surface));
+        if let Some(w) = self
+            .windows
+            .iter()
+            .find(|w| w.toplevel() == Some(&surface))
+            .cloned()
+        {
+            self.forget(&w);
+            self.space.unmap_elem(&w);
+        }
         let next = self
             .space
             .elements()
@@ -162,6 +174,62 @@ impl XdgShellHandler for Ferrite {
             .cloned();
         self.focus_window(next);
         self.needs_redraw = true;
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+        let pointer = self.seat.get_pointer().unwrap();
+        if !self.desktop() || self.grab.is_some() {
+            return;
+        }
+        if let Some(w) = self.window_for(&surface) {
+            let pos = pointer.current_location();
+            self.start_move(w, pos);
+        }
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        _serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        if !self.desktop() {
+            return;
+        }
+        if let Some(w) = self.window_for(&surface) {
+            self.start_resize_xdg(w, edges);
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        match self.window_for(&surface) {
+            Some(w) if self.desktop() => self.maximize(&w),
+            _ => {
+                if surface.is_initial_configure_sent() {
+                    surface.send_configure();
+                }
+            }
+        }
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        match self.window_for(&surface) {
+            Some(w) if self.desktop() => self.unmaximize(&w, None),
+            _ => {
+                if surface.is_initial_configure_sent() {
+                    surface.send_configure();
+                }
+            }
+        }
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(w) = self.window_for(&surface)
+            && self.desktop()
+        {
+            self.minimize(&w);
+        }
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -236,7 +304,49 @@ impl XdgShellHandler for Ferrite {
 }
 delegate_xdg_shell!(Ferrite);
 
+// ---------- xdg-decoration: we draw titlebars on the desktop ----------
+
+impl XdgDecorationHandler for Ferrite {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        let mode = if self.desktop() {
+            DecorationMode::ServerSide
+        } else {
+            DecorationMode::ClientSide
+        };
+        toplevel.with_pending_state(|s| s.decoration_mode = Some(mode));
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
+        // Kiosk mode never decorates; on the desktop, honour the client's choice.
+        let mode = if self.desktop() {
+            mode
+        } else {
+            DecorationMode::ClientSide
+        };
+        toplevel.with_pending_state(|s| s.decoration_mode = Some(mode));
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
+        self.needs_redraw = true;
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.new_decoration(toplevel);
+    }
+}
+delegate_xdg_decoration!(Ferrite);
+
 impl Ferrite {
+    pub fn window_for(&self, surface: &ToplevelSurface) -> Option<Window> {
+        self.windows
+            .iter()
+            .find(|w| w.toplevel() == Some(surface))
+            .cloned()
+    }
+
     fn handle_xdg_commit(&mut self, surface: &WlSurface) {
         let found = self
             .space
@@ -256,20 +366,15 @@ impl Ferrite {
             if !initial_configure_sent {
                 window.toplevel().unwrap().send_configure();
             }
-            // Center a new window once it has a size.
+            // Place a new window once it has a size.
             if self.unplaced.contains(&window) {
                 let size = window.geometry().size;
                 if size.w > 0 && size.h > 0 {
-                    if let Some(out) = self.output().and_then(|o| self.space.output_geometry(&o)) {
-                        let loc = (
-                            out.loc.x + (out.size.w - size.w).max(0) / 2,
-                            out.loc.y + (out.size.h - size.h).max(0) / 2,
-                        );
-                        self.space.map_element(window.clone(), loc, true);
-                    }
                     self.unplaced.retain(|w| w != &window);
+                    self.place(&window);
                 }
             }
+            self.resize_commit(&window);
         }
 
         self.popups.commit(surface);

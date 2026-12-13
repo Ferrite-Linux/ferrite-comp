@@ -22,7 +22,7 @@ use smithay::{
         renderer::{
             ImportDma,
             element::{
-                Kind,
+                AsRenderElements, Kind,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 surface::WaylandSurfaceRenderElement,
             },
@@ -31,7 +31,7 @@ use smithay::{
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::primary_gpu,
     },
-    desktop::{layer_map_for_output, space::SpaceRenderElements},
+    desktop::layer_map_for_output,
     output::{Mode as WlMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
@@ -40,18 +40,21 @@ use smithay::{
         rustix::fs::OFlags,
     },
     render_elements,
-    utils::{DeviceFd, Scale, Transform},
+    utils::{DeviceFd, Logical, Point, Rectangle, Scale, Transform},
+    wayland::shell::wlr_layer::Layer,
 };
 
+use crate::shell::Task;
 use crate::state::Ferrite;
+use crate::wm::{self, TITLEBAR, TitlebarKey};
 
 type GbmDrmCompositor =
     DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
 
 render_elements! {
     pub FrameElement<=GlesRenderer>;
-    Cursor=MemoryRenderBufferRenderElement<GlesRenderer>,
-    Space=SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
+    Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
+    Surface=WaylandSurfaceRenderElement<GlesRenderer>,
 }
 
 pub struct Udev {
@@ -161,6 +164,9 @@ pub fn run(
     output.set_preferred(wl_mode);
     let _global = output.create_global::<Ferrite>(&state.display_handle);
     state.space.map_output(&output, (0, 0));
+    if let Some(shell) = state.shell.as_mut() {
+        shell.set_output(Rectangle::from_size((w as i32, h as i32).into()));
+    }
 
     let surface = drm
         .create_surface(crtc, mode, &[conn.handle()])
@@ -278,7 +284,7 @@ impl Ferrite {
         if !self.needs_redraw {
             return;
         }
-        let Some(udev) = self.udev.as_mut() else {
+        let Some(udev) = self.udev.as_ref() else {
             return;
         };
         if udev.frame_pending || !udev.session.is_active() {
@@ -291,34 +297,120 @@ impl Ferrite {
         }
         self.needs_redraw = false;
 
-        let output = udev.output.clone();
-        let mut elements: Vec<FrameElement> = Vec::new();
+        // Desktop: redraw the shell and titlebars that changed.
+        let focused = self.focused_window();
+        let mut panel_visible = false;
+        if self.shell.is_some() {
+            let tasks = self
+                .windows
+                .iter()
+                .map(|w| {
+                    let minimized = self.minimized.contains(w);
+                    Task {
+                        title: wm::title(w),
+                        active: focused.as_ref() == Some(w) && !minimized,
+                        minimized,
+                    }
+                })
+                .collect();
+            let actions = self.shell.as_mut().unwrap().update(tasks);
+            if !actions.is_empty() {
+                self.run_shell_actions(actions);
+            }
+            self.update_titlebars();
+            panel_visible = !self.focused_window().is_some_and(|w| wm::is_fullscreen(&w));
+        }
 
+        let decorated: Vec<_> = self
+            .space
+            .elements()
+            .filter(|w| self.has_ssd(w))
+            .cloned()
+            .collect();
+        let udev = self.udev.as_mut().unwrap();
+        let output = udev.output.clone();
+        let scale = Scale::from(output.current_scale().fractional_scale());
+        let renderer = &mut udev.renderer;
+        let mut elements: Vec<FrameElement> = Vec::new();
+        let memory = |renderer: &mut GlesRenderer,
+                      buf: &MemoryRenderBuffer,
+                      loc: Point<i32, Logical>,
+                      kind: Kind|
+         -> Option<FrameElement> {
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                loc.to_f64().to_physical(scale),
+                buf,
+                None,
+                None,
+                None,
+                kind,
+            )
+            .map_err(|e| tracing::warn!("memory element: {e}"))
+            .ok()
+            .map(FrameElement::Memory)
+        };
+
+        // Front to back.
         if self.cursor_visible {
             let pos = self.seat.get_pointer().unwrap().current_location();
-            let scale = Scale::from(output.current_scale().fractional_scale());
-            let loc = pos.to_physical(scale);
-            match MemoryRenderBufferRenderElement::from_buffer(
-                &mut udev.renderer,
-                loc,
+            elements.extend(memory(
+                renderer,
                 &udev.cursor,
-                None,
-                None,
-                None,
+                pos.to_i32_round(),
                 Kind::Cursor,
-            ) {
-                Ok(e) => elements.push(FrameElement::Cursor(e)),
-                Err(e) => tracing::warn!("cursor: {e}"),
+            ));
+        }
+        if let Some(shell) = self.shell.as_ref()
+            && panel_visible
+        {
+            if let Some((_, r)) = shell.menu.as_ref() {
+                elements.extend(memory(renderer, &r.buffer, r.rect.loc, Kind::Unspecified));
+            }
+            elements.extend(memory(
+                renderer,
+                &shell.panel.buffer,
+                shell.panel.rect.loc,
+                Kind::Unspecified,
+            ));
+        }
+        let out_loc = self
+            .space
+            .output_geometry(&output)
+            .map(|g| g.loc)
+            .unwrap_or_default();
+        let layers = |renderer: &mut GlesRenderer, which: &[Layer]| -> Vec<FrameElement> {
+            let map = layer_map_for_output(&output);
+            let mut out = Vec::new();
+            for &l in which {
+                for layer in map.layers_on(l).rev() {
+                    let Some(geo) = map.layer_geometry(layer) else {
+                        continue;
+                    };
+                    let loc = (geo.loc + out_loc).to_physical_precise_round(scale);
+                    out.extend(layer.render_elements::<FrameElement>(renderer, loc, scale, 1.0));
+                }
+            }
+            out
+        };
+        elements.extend(layers(renderer, &[Layer::Overlay, Layer::Top]));
+        for w in self.space.elements().rev() {
+            let Some(geo) = self.space.element_geometry(w) else {
+                continue;
+            };
+            let render_loc = (geo.loc - w.geometry().loc).to_physical_precise_round(scale);
+            elements.extend(w.render_elements::<FrameElement>(renderer, render_loc, scale, 1.0));
+            if self.shell.is_some()
+                && let Some((_, buf)) = wm::win_state(w).borrow().titlebar.as_ref()
+                && decorated.contains(w)
+            {
+                let loc = Point::from((geo.loc.x, geo.loc.y - TITLEBAR));
+                elements.extend(memory(renderer, buf, loc, Kind::Unspecified));
             }
         }
-        match smithay::desktop::space::space_render_elements(
-            &mut udev.renderer,
-            [&self.space],
-            &output,
-            1.0,
-        ) {
-            Ok(space) => elements.extend(space.into_iter().map(FrameElement::Space)),
-            Err(e) => tracing::warn!("space: {e:?}"),
+        elements.extend(layers(renderer, &[Layer::Bottom, Layer::Background]));
+        if let Some((geo, buf)) = self.shell.as_ref().and_then(|s| s.wallpaper.as_ref()) {
+            elements.extend(memory(renderer, buf, geo.loc, Kind::Unspecified));
         }
 
         let bg = crate::BACKGROUND;
@@ -343,6 +435,37 @@ impl Ferrite {
                 }
             }
             Err(e) => tracing::warn!("render: {e:?}"),
+        }
+    }
+
+    /// Re-render titlebars whose content changed.
+    fn update_titlebars(&mut self) {
+        let focused = self.focused_window();
+        let windows: Vec<_> = self.space.elements().cloned().collect();
+        for w in windows {
+            if !self.has_ssd(&w) {
+                continue;
+            }
+            let Some(geo) = self.space.element_geometry(&w) else {
+                continue;
+            };
+            let key = TitlebarKey {
+                title: wm::title(&w),
+                width: geo.size.w,
+                active: focused.as_ref() == Some(&w),
+                maximized: wm::is_maximized(&w),
+                hover: self
+                    .hover
+                    .as_ref()
+                    .filter(|(hw, _)| *hw == w)
+                    .map(|(_, p)| *p),
+            };
+            let state = wm::win_state(&w);
+            if state.borrow().titlebar.as_ref().map(|(k, _)| k) == Some(&key) {
+                continue;
+            }
+            let buf = self.shell.as_mut().unwrap().titlebar(key.clone());
+            state.borrow_mut().titlebar = Some((key, buf));
         }
     }
 

@@ -1,4 +1,11 @@
 //! Keyboard and pointer input.
+//!
+//! Desktop shortcuts: Super opens the launcher, Super+Enter a terminal,
+//! Super+Q / Alt+F4 close, Super+Up maximize, Super+Down minimize,
+//! Alt+Tab switch windows, Super+drag move. Always: Ctrl+Alt+Backspace
+//! quits (logs out), Ctrl+Alt+F1..F12 switch VT.
+
+use std::time::{Duration, Instant};
 
 use smithay::{
     backend::input::{
@@ -6,76 +13,43 @@ use smithay::{
         KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
-        keyboard::{FilterResult, keysyms},
+        keyboard::{FilterResult, keysyms, xkb},
         pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
     },
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point, SERIAL_COUNTER},
 };
 
+use crate::shell::{Action as ShellAction, Menu};
 use crate::state::Ferrite;
+use crate::wm::Part;
+
+const BTN_LEFT: u32 = 0x110;
 
 /// Compositor shortcuts, handled before clients see the key.
 enum Action {
     Quit,
     SwitchVt(i32),
+    Terminal,
+    ToggleLauncher,
+    CloseWindow,
+    ToggleMaximize,
+    Minimize,
+    Cycle,
+    /// Swallowed (went to the shell).
+    None,
 }
 
 impl Ferrite {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         tracing::trace!(event = input_name(&event), "input");
         match event {
-            InputEvent::Keyboard { event } => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = Event::time_msec(&event);
-                let pressed = event.state() == KeyState::Pressed;
-                let action = self.seat.get_keyboard().unwrap().input::<Action, _>(
-                    self,
-                    event.key_code(),
-                    event.state(),
-                    serial,
-                    time,
-                    |_, mods, handle| {
-                        if !pressed || !(mods.ctrl && mods.alt) {
-                            return FilterResult::Forward;
-                        }
-                        let sym = handle.modified_sym().raw();
-                        if sym == keysyms::KEY_BackSpace {
-                            return FilterResult::Intercept(Action::Quit);
-                        }
-                        if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12)
-                            .contains(&sym)
-                        {
-                            return FilterResult::Intercept(Action::SwitchVt(
-                                (sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32,
-                            ));
-                        }
-                        FilterResult::Forward
-                    },
-                );
-                match action {
-                    Some(Action::Quit) => self.loop_signal.stop(),
-                    Some(Action::SwitchVt(vt)) => {
-                        if let Some(udev) = self.udev.as_mut() {
-                            udev.change_vt(vt);
-                        }
-                    }
-                    None => {}
-                }
-            }
+            InputEvent::Keyboard { event } => self.on_key::<I>(event),
             InputEvent::PointerMotion { event } => {
                 let pointer = self.seat.get_pointer().unwrap();
                 let pos = self.clamp(pointer.current_location() + event.delta());
-                let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under(pos);
-                pointer.motion(
-                    self,
-                    under.clone(),
-                    &MotionEvent {
-                        location: pos,
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
+                self.pointer_moved(pos, event.time_msec());
+                let under = self.pointer_focus(pos);
                 pointer.relative_motion(
                     self,
                     under,
@@ -86,51 +60,31 @@ impl Ferrite {
                     },
                 );
                 pointer.frame(self);
-                self.needs_redraw = true;
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let Some(output) = self.output() else { return };
-                let Some(geo) = self.space.output_geometry(&output) else {
+                let Some(geo) = self.output_geometry() else {
                     return;
                 };
                 let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
-                let serial = SERIAL_COUNTER.next_serial();
-                let pointer = self.seat.get_pointer().unwrap();
-                let under = self.surface_under(pos);
-                pointer.motion(
-                    self,
-                    under,
-                    &MotionEvent {
-                        location: pos,
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(self);
-                self.needs_redraw = true;
+                self.pointer_moved(pos, event.time_msec());
+                self.seat.get_pointer().unwrap().frame(self);
             }
             InputEvent::PointerButton { event } => {
+                let pressed = event.state() == ButtonState::Pressed;
+                let forward = self.on_button(event.button_code(), pressed);
                 let pointer = self.seat.get_pointer().unwrap();
-                let serial = SERIAL_COUNTER.next_serial();
-                if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
-                    let window = self
-                        .space
-                        .element_under(pointer.current_location())
-                        .map(|(w, _)| w.clone());
-                    if window.is_some() {
-                        self.focus_window(window);
-                    }
+                if forward {
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button: event.button_code(),
+                            state: event.state(),
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time_msec(),
+                        },
+                    );
+                    pointer.frame(self);
                 }
-                pointer.button(
-                    self,
-                    &ButtonEvent {
-                        button: event.button_code(),
-                        state: event.state(),
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(self);
                 self.needs_redraw = true;
             }
             InputEvent::PointerAxis { event } => {
@@ -140,6 +94,17 @@ impl Ferrite {
                         .amount(axis)
                         .unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0)
                 };
+                let pos = self.seat.get_pointer().unwrap().current_location();
+                if let Some(shell) = self.shell.as_mut()
+                    && shell.contains(pos)
+                {
+                    if let Some((_, r)) = shell.menu.as_mut() {
+                        r.input.scroll += amount(Axis::Vertical) as f32;
+                        r.dirty = true;
+                        self.needs_redraw = true;
+                    }
+                    return;
+                }
                 let mut frame = AxisFrame::new(event.time_msec()).source(source);
                 for axis in [Axis::Horizontal, Axis::Vertical] {
                     let v = amount(axis);
@@ -161,8 +126,277 @@ impl Ferrite {
         }
     }
 
+    fn on_key<I: InputBackend>(&mut self, event: I::KeyboardKeyEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = Event::time_msec(&event);
+        let pressed = event.state() == KeyState::Pressed;
+        let action = self.seat.get_keyboard().unwrap().input::<Action, _>(
+            self,
+            event.key_code(),
+            event.state(),
+            serial,
+            time,
+            |state, mods, handle| {
+                let sym = handle.modified_sym().raw();
+                let is_logo = matches!(sym, keysyms::KEY_Super_L | keysyms::KEY_Super_R);
+                if pressed {
+                    if mods.ctrl && mods.alt {
+                        if sym == keysyms::KEY_BackSpace {
+                            return FilterResult::Intercept(Action::Quit);
+                        }
+                        if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12)
+                            .contains(&sym)
+                        {
+                            return FilterResult::Intercept(Action::SwitchVt(
+                                (sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32,
+                            ));
+                        }
+                    }
+                    state.logo_alone = is_logo;
+                }
+                let Some(shell) = state.shell.as_mut() else {
+                    return FilterResult::Forward;
+                };
+                if !pressed {
+                    if is_logo && std::mem::take(&mut state.logo_alone) {
+                        return FilterResult::Intercept(Action::ToggleLauncher);
+                    }
+                    return if shell.menu_open().is_some() {
+                        FilterResult::Intercept(Action::None)
+                    } else {
+                        FilterResult::Forward
+                    };
+                }
+                if mods.logo {
+                    match sym {
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                            return FilterResult::Intercept(Action::Terminal);
+                        }
+                        keysyms::KEY_q | keysyms::KEY_Q => {
+                            return FilterResult::Intercept(Action::CloseWindow);
+                        }
+                        keysyms::KEY_Up => return FilterResult::Intercept(Action::ToggleMaximize),
+                        keysyms::KEY_Down => return FilterResult::Intercept(Action::Minimize),
+                        _ => {}
+                    }
+                }
+                if mods.alt && !mods.ctrl {
+                    match sym {
+                        keysyms::KEY_F4 => return FilterResult::Intercept(Action::CloseWindow),
+                        keysyms::KEY_Tab => return FilterResult::Intercept(Action::Cycle),
+                        _ => {}
+                    }
+                }
+                if shell.menu_open().is_some() && !is_logo {
+                    use ferrite_ui::Key;
+                    let key = match sym {
+                        keysyms::KEY_BackSpace => Some(Key::Backspace),
+                        keysyms::KEY_Delete => Some(Key::Delete),
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => Some(Key::Enter),
+                        keysyms::KEY_Tab => Some(Key::Tab),
+                        keysyms::KEY_ISO_Left_Tab => Some(Key::ShiftTab),
+                        keysyms::KEY_Escape => Some(Key::Escape),
+                        keysyms::KEY_Up => Some(Key::Up),
+                        keysyms::KEY_Down => Some(Key::Down),
+                        _ => None,
+                    };
+                    let text: String = if key.is_none() && !mods.ctrl && !mods.alt && !mods.logo {
+                        xkb::keysym_to_utf8(handle.modified_sym())
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect()
+                    } else {
+                        String::new()
+                    };
+                    shell.key(key, &text);
+                    return FilterResult::Intercept(Action::None);
+                }
+                FilterResult::Forward
+            },
+        );
+        let focused = self.focused_window();
+        let handled = action.is_some();
+        match action {
+            Some(Action::Quit) => self.loop_signal.stop(),
+            Some(Action::SwitchVt(vt)) => {
+                if let Some(udev) = self.udev.as_mut() {
+                    udev.change_vt(vt);
+                }
+            }
+            Some(Action::Terminal) => crate::spawn(crate::TERMINAL),
+            Some(Action::ToggleLauncher) => {
+                if let Some(shell) = self.shell.as_mut() {
+                    shell.toggle_menu(Menu::Launcher);
+                }
+            }
+            Some(Action::CloseWindow) => {
+                if let Some(w) = focused {
+                    self.close(&w);
+                }
+            }
+            Some(Action::ToggleMaximize) => {
+                if let Some(w) = focused {
+                    self.toggle_maximize(&w);
+                }
+            }
+            Some(Action::Minimize) => {
+                if let Some(w) = focused {
+                    self.minimize(&w);
+                }
+            }
+            Some(Action::Cycle) => self.cycle_focus(),
+            Some(Action::None) | None => {}
+        }
+        if handled {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Where pointer events go: nowhere over the shell, titlebars and during grabs.
+    fn pointer_focus(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.grab.is_some() || self.shell.as_ref().is_some_and(|s| s.contains(pos)) {
+            return None;
+        }
+        self.surface_under(pos)
+    }
+
+    fn pointer_moved(&mut self, pos: Point<f64, Logical>, time: u32) {
+        let pointer = self.seat.get_pointer().unwrap();
+        if self.grab.is_some() {
+            self.grab_motion(pos);
+        }
+        if let Some(shell) = self.shell.as_mut() {
+            shell.pointer(Some(pos));
+        }
+        if self.desktop() && self.grab.is_none() {
+            self.hover = self
+                .hit(pos)
+                .filter(|h| matches!(h.part, Part::Close | Part::Maximize | Part::Minimize))
+                .map(|h| (h.window, h.part));
+        }
+        let under = self.pointer_focus(pos);
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: pos,
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        self.needs_redraw = true;
+    }
+
+    /// Returns whether the client under the pointer should get the button.
+    fn on_button(&mut self, button: u32, pressed: bool) -> bool {
+        let pos = self.seat.get_pointer().unwrap().current_location();
+        if !self.desktop() {
+            if pressed {
+                let hit = self.hit(pos).map(|h| h.window);
+                if hit.is_some() {
+                    self.focus_window(hit);
+                }
+            }
+            return true;
+        }
+        // Release ends a grab, or goes to the shell if the press did.
+        if !pressed {
+            if self.grab.is_some() {
+                self.end_grab();
+                return true;
+            }
+            if std::mem::take(&mut self.shell_pressed) {
+                if let Some(shell) = self.shell.as_mut() {
+                    shell.button(pos, false);
+                }
+                return false;
+            }
+            return true;
+        }
+        let shell = self.shell.as_mut().unwrap();
+        if shell.contains(pos) {
+            if button == BTN_LEFT {
+                shell.button(pos, true);
+                self.shell_pressed = true;
+            }
+            return false;
+        }
+        // Clicking anywhere else closes an open menu.
+        shell.close_menu();
+
+        let Some(hit) = self.hit(pos) else {
+            self.focus_window(None);
+            return true;
+        };
+        tracing::debug!(part = ?hit.part, button, "press");
+        let window = hit.window.clone();
+        self.focus_window(Some(window.clone()));
+        if button != BTN_LEFT {
+            return hit.part == Part::Content;
+        }
+        let logo = self
+            .seat
+            .get_keyboard()
+            .is_some_and(|k| k.modifier_state().logo);
+        match hit.part {
+            Part::Content if logo => {
+                self.start_move(window, pos);
+                false
+            }
+            Part::Content => true,
+            Part::Titlebar => {
+                let double = self
+                    .last_titlebar_click
+                    .as_ref()
+                    .is_some_and(|(w, t)| *w == window && t.elapsed() < Duration::from_millis(500));
+                if double {
+                    self.last_titlebar_click = None;
+                    self.toggle_maximize(&window);
+                } else {
+                    self.last_titlebar_click = Some((window.clone(), Instant::now()));
+                    self.start_move(window, pos);
+                }
+                false
+            }
+            Part::Close => {
+                self.close(&window);
+                false
+            }
+            Part::Maximize => {
+                self.toggle_maximize(&window);
+                false
+            }
+            Part::Minimize => {
+                self.minimize(&window);
+                false
+            }
+            Part::Edge(edges) => {
+                self.start_resize(window, edges, pos);
+                false
+            }
+        }
+    }
+
+    /// Carry out what the shell asked for (after it was drawn).
+    pub fn run_shell_actions(&mut self, actions: Vec<ShellAction>) {
+        for a in actions {
+            match a {
+                ShellAction::Launch(cmd) => crate::spawn(&cmd),
+                ShellAction::Task(i) => {
+                    if let Some(w) = self.windows.get(i).cloned() {
+                        self.task_clicked(&w);
+                    }
+                }
+                ShellAction::LogOut => self.loop_signal.stop(),
+                ShellAction::Restart => crate::spawn("systemctl reboot"),
+                ShellAction::PowerOff => crate::spawn("systemctl poweroff"),
+            }
+            self.needs_redraw = true;
+        }
+    }
+
     fn clamp(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
-        let Some(geo) = self.output().and_then(|o| self.space.output_geometry(&o)) else {
+        let Some(geo) = self.output_geometry() else {
             return pos;
         };
         let x = pos

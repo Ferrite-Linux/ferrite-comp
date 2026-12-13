@@ -1,19 +1,24 @@
 //! ferrite-comp: Ferrite's Wayland compositor, built on Smithay.
 //!
-//!   ferrite-comp [-- COMMAND ARGS...]
+//!   ferrite-comp --desktop            the Ferrite desktop (a login session)
+//!   ferrite-comp [-- COMMAND ARGS...]  kiosk: one fullscreen app (installer, greeter)
 //!
 //! Runs on the DRM/KMS device of the current seat (start it from a VT or a
 //! systemd unit with a logind session). COMMAND is started once the Wayland
 //! socket is up, with WAYLAND_DISPLAY set; when it exits, so does the
-//! compositor (this is how the installer session works).
+//! compositor (this is how the installer and greeter sessions work).
 //!
-//! Shortcuts: Ctrl+Alt+Backspace quits, Ctrl+Alt+F1..F12 switches VT.
+//! Shortcuts are listed in input.rs.
 
+mod apps;
 mod handlers;
 mod input;
+mod shell;
 mod state;
 mod udev;
+mod wm;
 
+use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
 
@@ -29,30 +34,81 @@ pub const BACKGROUND: [f32; 4] = [
     1.0,
 ];
 
+/// The terminal the desktop opens (Super+Enter, Terminal=true apps).
+pub const TERMINAL: &str = "alacritty";
+
+/// Start a program for the user, detached from the compositor.
+pub fn spawn(cmd: &str) {
+    tracing::info!("starting {cmd}");
+    match Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .process_group(0)
+        .spawn()
+    {
+        // Reap it when it exits.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => tracing::warn!("could not start {cmd}: {e}"),
+    }
+}
+
 fn main() {
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let desktop = args.first().is_some_and(|a| a == "--desktop");
+    if desktop {
+        args.remove(0);
+    }
     let command: Vec<String> = match args.iter().position(|a| a == "--") {
         Some(i) => args[i + 1..].to_vec(),
         None if args.is_empty() => Vec::new(),
         None => {
-            eprintln!("usage: ferrite-comp [-- COMMAND ARGS...]");
+            eprintln!("usage: ferrite-comp [--desktop] [-- COMMAND ARGS...]");
             std::process::exit(2);
         }
     };
 
     let mut event_loop: EventLoop<'static, Ferrite> = EventLoop::try_new().expect("event loop");
     let display: Display<Ferrite> = Display::new().expect("wayland display");
-    let mut state = Ferrite::new(display, event_loop.handle(), event_loop.get_signal());
+    let mut state = Ferrite::new(
+        display,
+        event_loop.handle(),
+        event_loop.get_signal(),
+        desktop,
+    );
 
     if let Err(e) = udev::run(&mut event_loop, &mut state) {
         tracing::error!("could not start: {e}");
         std::process::exit(1);
     }
     tracing::info!("listening on {}", state.socket_name.to_string_lossy());
+
+    // Everything we start talks Wayland to us.
+    // Safety: single-threaded so far; nothing else reads the environment concurrently.
+    unsafe {
+        std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
+        std::env::set_var("XDG_SESSION_TYPE", "wayland");
+        if desktop {
+            std::env::set_var("XDG_CURRENT_DESKTOP", "Ferrite");
+            std::env::set_var("XDG_SESSION_DESKTOP", "ferrite");
+            std::env::set_var("MOZ_ENABLE_WAYLAND", "1");
+            std::env::set_var("QT_QPA_PLATFORM", "wayland;xcb");
+            std::env::set_var("SDL_VIDEODRIVER", "wayland");
+            std::env::set_var("_JAVA_AWT_WM_NONREPARENTING", "1");
+        }
+    }
+    if desktop {
+        // Let D-Bus activated and systemd --user services find the display.
+        spawn(
+            "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
+             XDG_SESSION_TYPE XDG_SESSION_DESKTOP 2>/dev/null",
+        );
+    }
 
     let mut child = command.split_first().and_then(|(prog, rest)| {
         match Command::new(prog)
@@ -74,6 +130,11 @@ fn main() {
     event_loop
         .run(Some(Duration::from_millis(16)), &mut state, |state| {
             state.space.refresh();
+            if let Some(shell) = state.shell.as_mut()
+                && shell.tick()
+            {
+                state.needs_redraw = true;
+            }
             state.popups.cleanup();
             state.render_if_needed();
             let _ = display_handle.flush_clients();
