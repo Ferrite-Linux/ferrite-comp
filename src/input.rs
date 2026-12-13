@@ -2,8 +2,9 @@
 //!
 //! Desktop shortcuts: Super opens the launcher, Super+Enter a terminal,
 //! Super+Q / Alt+F4 close, Super+Up maximize, Super+Down minimize,
-//! Alt+Tab switch windows, Super+drag move. Always: Ctrl+Alt+Backspace
-//! quits (logs out), Ctrl+Alt+F1..F12 switch VT.
+//! Super+L lock, Alt+Tab switch windows, Super+drag move. Always:
+//! Ctrl+Alt+Backspace quits (logs out; not while locked), Ctrl+Alt+F1..F12
+//! switch VT.
 
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,22 @@ use crate::wm::Part;
 
 const BTN_LEFT: u32 = 0x110;
 
+/// Apply pointer settings to a libinput device.
+pub fn configure_device(
+    dev: &mut smithay::reexports::input::Device,
+    c: &ferrite_config::InputConfig,
+) {
+    if dev.config_accel_is_available() {
+        let _ = dev.config_accel_set_speed(c.pointer_speed.clamp(-1.0, 1.0));
+    }
+    if dev.config_scroll_has_natural_scroll() {
+        let _ = dev.config_scroll_set_natural_scroll_enabled(c.natural_scrolling);
+    }
+    if dev.config_tap_finger_count() > 0 {
+        let _ = dev.config_tap_set_enabled(c.tap_to_click);
+    }
+}
+
 /// Compositor shortcuts, handled before clients see the key.
 enum Action {
     Quit,
@@ -36,6 +53,7 @@ enum Action {
     ToggleMaximize,
     Minimize,
     Cycle,
+    Lock,
     /// Swallowed (went to the shell).
     None,
 }
@@ -43,6 +61,12 @@ enum Action {
 impl Ferrite {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         tracing::trace!(event = input_name(&event), "input");
+        if !matches!(
+            event,
+            InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+        ) {
+            self.last_activity = Instant::now();
+        }
         match event {
             InputEvent::Keyboard { event } => self.on_key::<I>(event),
             InputEvent::PointerMotion { event } => {
@@ -62,7 +86,7 @@ impl Ferrite {
                 pointer.frame(self);
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let Some(geo) = self.output_geometry() else {
+                let Some(geo) = self.outputs_bounds() else {
                     return;
                 };
                 let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
@@ -98,6 +122,9 @@ impl Ferrite {
                 if let Some(shell) = self.shell.as_mut()
                     && shell.contains(pos)
                 {
+                    if shell.lock.is_some() {
+                        return;
+                    }
                     if let Some((_, r)) = shell.menu.as_mut() {
                         r.input.scroll += amount(Axis::Vertical) as f32;
                         r.dirty = true;
@@ -140,8 +167,9 @@ impl Ferrite {
                 let sym = handle.modified_sym().raw();
                 let is_logo = matches!(sym, keysyms::KEY_Super_L | keysyms::KEY_Super_R);
                 if pressed {
+                    let locked = state.locked();
                     if mods.ctrl && mods.alt {
-                        if sym == keysyms::KEY_BackSpace {
+                        if sym == keysyms::KEY_BackSpace && !locked {
                             return FilterResult::Intercept(Action::Quit);
                         }
                         if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12)
@@ -161,14 +189,17 @@ impl Ferrite {
                     if is_logo && std::mem::take(&mut state.logo_alone) {
                         return FilterResult::Intercept(Action::ToggleLauncher);
                     }
-                    return if shell.menu_open().is_some() {
+                    return if shell.wants_keys() {
                         FilterResult::Intercept(Action::None)
                     } else {
                         FilterResult::Forward
                     };
                 }
-                if mods.logo {
+                if mods.logo && shell.lock.is_none() {
                     match sym {
+                        keysyms::KEY_l | keysyms::KEY_L => {
+                            return FilterResult::Intercept(Action::Lock);
+                        }
                         keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
                             return FilterResult::Intercept(Action::Terminal);
                         }
@@ -180,14 +211,14 @@ impl Ferrite {
                         _ => {}
                     }
                 }
-                if mods.alt && !mods.ctrl {
+                if mods.alt && !mods.ctrl && shell.lock.is_none() {
                     match sym {
                         keysyms::KEY_F4 => return FilterResult::Intercept(Action::CloseWindow),
                         keysyms::KEY_Tab => return FilterResult::Intercept(Action::Cycle),
                         _ => {}
                     }
                 }
-                if shell.menu_open().is_some() && !is_logo {
+                if shell.wants_keys() && !is_logo {
                     use ferrite_ui::Key;
                     let key = match sym {
                         keysyms::KEY_BackSpace => Some(Key::Backspace),
@@ -225,7 +256,9 @@ impl Ferrite {
             }
             Some(Action::Terminal) => crate::spawn(crate::TERMINAL),
             Some(Action::ToggleLauncher) => {
-                if let Some(shell) = self.shell.as_mut() {
+                if let Some(shell) = self.shell.as_mut()
+                    && shell.lock.is_none()
+                {
                     shell.toggle_menu(Menu::Launcher);
                 }
             }
@@ -245,6 +278,7 @@ impl Ferrite {
                 }
             }
             Some(Action::Cycle) => self.cycle_focus(),
+            Some(Action::Lock) => self.lock(),
             Some(Action::None) | None => {}
         }
         if handled {
@@ -254,6 +288,9 @@ impl Ferrite {
 
     /// Where pointer events go: nowhere over the shell, titlebars and during grabs.
     fn pointer_focus(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.locked() {
+            return None;
+        }
         if self.grab.is_some() || self.shell.as_ref().is_some_and(|s| s.contains(pos)) {
             return None;
         }
@@ -268,7 +305,7 @@ impl Ferrite {
         if let Some(shell) = self.shell.as_mut() {
             shell.pointer(Some(pos));
         }
-        if self.desktop() && self.grab.is_none() {
+        if self.desktop() && self.grab.is_none() && !self.locked() {
             self.hover = self
                 .hit(pos)
                 .filter(|h| matches!(h.part, Part::Close | Part::Maximize | Part::Minimize))
@@ -314,6 +351,13 @@ impl Ferrite {
             return true;
         }
         let shell = self.shell.as_mut().unwrap();
+        if shell.lock.is_some() {
+            if button == BTN_LEFT {
+                shell.button(pos, true);
+                self.shell_pressed = true;
+            }
+            return false;
+        }
         if shell.contains(pos) {
             if button == BTN_LEFT {
                 shell.button(pos, true);
@@ -387,6 +431,18 @@ impl Ferrite {
                         self.task_clicked(&w);
                     }
                 }
+                ShellAction::Lock => self.lock(),
+                ShellAction::Unlocked => self.unlocked(),
+                ShellAction::NoteGone(id, why) => {
+                    if let Some(bus) = self.notify_bus.as_ref() {
+                        bus.closed(id, why);
+                    }
+                }
+                ShellAction::NoteInvoked(id, key) => {
+                    if let Some(bus) = self.notify_bus.as_ref() {
+                        bus.action(id, &key);
+                    }
+                }
                 ShellAction::LogOut => self.loop_signal.stop(),
                 ShellAction::Restart => crate::spawn("systemctl reboot"),
                 ShellAction::PowerOff => crate::spawn("systemctl poweroff"),
@@ -395,17 +451,25 @@ impl Ferrite {
         }
     }
 
+    /// Keep the pointer on a display: the nearest point of the nearest one.
     fn clamp(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
-        let Some(geo) = self.output_geometry() else {
-            return pos;
-        };
-        let x = pos
-            .x
-            .clamp(geo.loc.x as f64, (geo.loc.x + geo.size.w - 1) as f64);
-        let y = pos
-            .y
-            .clamp(geo.loc.y as f64, (geo.loc.y + geo.size.h - 1) as f64);
-        (x, y).into()
+        let mut best: Option<(f64, Point<f64, Logical>)> = None;
+        for o in self.space.outputs() {
+            let Some(geo) = self.space.output_geometry(o) else {
+                continue;
+            };
+            let x = pos
+                .x
+                .clamp(geo.loc.x as f64, (geo.loc.x + geo.size.w - 1) as f64);
+            let y = pos
+                .y
+                .clamp(geo.loc.y as f64, (geo.loc.y + geo.size.h - 1) as f64);
+            let d = (x - pos.x).powi(2) + (y - pos.y).powi(2);
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, (x, y).into()));
+            }
+        }
+        best.map(|(_, p)| p).unwrap_or(pos)
     }
 }
 

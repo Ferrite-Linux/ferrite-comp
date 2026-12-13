@@ -18,6 +18,19 @@ pub struct AppEntry {
 }
 
 impl AppEntry {
+    /// An entry for previews and screenshots.
+    pub fn demo(name: &str, comment: &str, icon: &str) -> Self {
+        Self {
+            id: name.to_lowercase(),
+            name: name.into(),
+            comment: comment.into(),
+            icon: icon.into(),
+            wm_class: String::new(),
+            exec: "true".into(),
+            terminal: false,
+        }
+    }
+
     /// Shell command line that starts the app.
     pub fn command(&self) -> String {
         let exec = strip_field_codes(&self.exec);

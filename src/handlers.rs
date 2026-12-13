@@ -50,7 +50,9 @@ use smithay::{
     },
 };
 
-use crate::state::{ClientState, Ferrite};
+use smithay::wayland::seat::WaylandFocus;
+
+use crate::state::{ClientState, Ferrite, Focus};
 
 // ---------- wl_compositor / wl_shm ----------
 
@@ -60,6 +62,9 @@ impl CompositorHandler for Ferrite {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        if let Some(x) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &x.compositor_state;
+        }
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
@@ -70,12 +75,16 @@ impl CompositorHandler for Ferrite {
             while let Some(parent) = get_parent(&root) {
                 root = parent;
             }
-            if let Some(window) = self
+            let found = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
-            {
+                .find(|w| w.wl_surface().is_some_and(|s| *s == root))
+                .cloned();
+            if let Some(window) = found {
                 window.on_commit();
+                if window.is_x11() {
+                    self.resize_commit(&window);
+                }
             }
         }
         self.handle_xdg_commit(surface);
@@ -100,7 +109,7 @@ delegate_shm!(Ferrite);
 // ---------- seat / data device / output ----------
 
 impl SeatHandler for Ferrite {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = Focus;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -114,9 +123,11 @@ impl SeatHandler for Ferrite {
         self.needs_redraw = true;
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&Focus>) {
         let dh = &self.display_handle;
-        let client = focused.and_then(|s| dh.get_client(s.id()).ok());
+        let client = focused
+            .and_then(|f| f.wl_surface())
+            .and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client);
     }
 }
@@ -258,7 +269,10 @@ impl XdgShellHandler for Ferrite {
         surface: ToplevelSurface,
         _output: Option<wl_output::WlOutput>,
     ) {
-        let Some(output) = self.output() else { return };
+        let pointer = self.seat.get_pointer().unwrap().current_location();
+        let Some(output) = self.output_at(pointer) else {
+            return;
+        };
         let Some(geo) = self.space.output_geometry(&output) else {
             return;
         };
@@ -396,7 +410,12 @@ impl Ferrite {
         else {
             return;
         };
-        let Some(output) = self.output() else { return };
+        let Some(win_loc) = self.space.element_location(window) else {
+            return;
+        };
+        let Some(output) = self.output_at(win_loc.to_f64()) else {
+            return;
+        };
         let (Some(out_geo), Some(win_geo)) = (
             self.space.output_geometry(&output),
             self.space.element_geometry(window),

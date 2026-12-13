@@ -1,12 +1,16 @@
 //! Compositor state shared by all backends.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use smithay::{
     desktop::{PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output},
-    input::{Seat, SeatState, keyboard::XkbConfig},
+    input::{
+        Seat, SeatState,
+        keyboard::{KeyboardTarget, KeysymHandle, ModifiersState, XkbConfig},
+    },
     output::Output,
     reexports::{
         calloop::{Interest, LoopHandle, LoopSignal, Mode, PostAction, generic::Generic},
@@ -17,10 +21,11 @@ use smithay::{
             protocol::wl_surface::WlSurface,
         },
     },
-    utils::{Logical, Point, Rectangle},
+    utils::{IsAlive, Logical, Point, Rectangle, Serial},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
+        seat::WaylandFocus,
         selection::data_device::DataDeviceState,
         shell::{
             wlr_layer::WlrLayerShellState,
@@ -28,7 +33,9 @@ use smithay::{
         },
         shm::ShmState,
         socket::ListeningSocketSource,
+        xwayland_shell::XWaylandShellState,
     },
+    xwayland::{X11Surface, X11Wm},
 };
 
 use crate::shell::Shell;
@@ -56,7 +63,24 @@ pub struct Ferrite {
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Ferrite>,
     pub data_device_state: DataDeviceState,
+    pub xwayland_shell_state: XWaylandShellState,
     pub seat: Seat<Self>,
+
+    /// X11 apps (desktop only): the window manager once Xwayland is up.
+    pub xwm: Option<X11Wm>,
+    /// X11 menus and tooltips (override-redirect windows): shown, not managed.
+    pub x11_overrides: Vec<Window>,
+
+    /// ~/.config/ferrite/desktop.toml, reloaded when it changes.
+    pub config: ferrite_config::Config,
+    pub config_stamp: Option<SystemTime>,
+    pub last_config_check: Instant,
+    /// Focus to give back after unlocking.
+    pub focus_before_lock: Option<Window>,
+    /// Last keyboard or pointer input, for the idle lock.
+    pub last_activity: Instant,
+    /// Notifications D-Bus service (to send signals back).
+    pub notify_bus: Option<crate::notify::Bus>,
 
     pub udev: Option<Udev>,
     /// Something changed on screen; render at the next opportunity.
@@ -106,10 +130,19 @@ impl Ferrite {
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
+        let config = ferrite_config::Config::load();
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
-        seat.add_keyboard(XkbConfig::default(), 400, 30)
-            .expect("keyboard");
+        let xkb = XkbConfig {
+            layout: &config.input.keyboard_layout,
+            variant: &config.input.keyboard_variant,
+            ..XkbConfig::default()
+        };
+        if seat.add_keyboard(xkb, 400, 30).is_err() {
+            seat.add_keyboard(XkbConfig::default(), 400, 30)
+                .expect("keyboard");
+        }
         seat.add_pointer();
 
         let socket_name = Self::listen(display, &loop_handle);
@@ -131,11 +164,20 @@ impl Ferrite {
             output_manager_state,
             seat_state,
             data_device_state,
+            xwayland_shell_state,
             seat,
+            xwm: None,
+            x11_overrides: Vec::new(),
+            config_stamp: ferrite_config::Config::stamp(),
+            last_config_check: Instant::now(),
+            focus_before_lock: None,
+            last_activity: Instant::now(),
+            notify_bus: None,
             udev: None,
             needs_redraw: true,
             cursor_visible: true,
-            shell: desktop.then(Shell::new),
+            shell: desktop.then(|| Shell::new(&config)),
+            config,
             windows: Vec::new(),
             minimized: Vec::new(),
             grab: None,
@@ -178,21 +220,53 @@ impl Ferrite {
         name
     }
 
+    /// The primary output: where the panel is.
     pub fn output(&self) -> Option<Output> {
-        self.space.outputs().next().cloned()
+        let outputs: Vec<&Output> = self.space.outputs().collect();
+        outputs
+            .iter()
+            .find(|o| self.config.display(&o.name()).primary)
+            .or(outputs.first())
+            .map(|o| (*o).clone())
     }
 
     pub fn output_geometry(&self) -> Option<Rectangle<i32, Logical>> {
         self.output().and_then(|o| self.space.output_geometry(&o))
     }
 
-    /// Where windows go: the output minus the panel.
-    pub fn work_area(&self) -> Option<Rectangle<i32, Logical>> {
-        let mut geo = self.output_geometry()?;
-        if self.desktop() {
+    /// The output at `pos` (or the primary one).
+    pub fn output_at(&self, pos: Point<f64, Logical>) -> Option<Output> {
+        self.space
+            .outputs()
+            .find(|o| {
+                self.space
+                    .output_geometry(o)
+                    .is_some_and(|g| g.to_f64().contains(pos))
+            })
+            .cloned()
+            .or_else(|| self.output())
+    }
+
+    /// All outputs together.
+    pub fn outputs_bounds(&self) -> Option<Rectangle<i32, Logical>> {
+        self.space
+            .outputs()
+            .filter_map(|o| self.space.output_geometry(o))
+            .reduce(|a, b| a.merge(b))
+    }
+
+    /// Where windows go on the output at `pos`: the output minus the panel.
+    pub fn work_area_at(&self, pos: Point<f64, Logical>) -> Option<Rectangle<i32, Logical>> {
+        let output = self.output_at(pos)?;
+        let mut geo = self.space.output_geometry(&output)?;
+        if self.desktop() && Some(&output) == self.output().as_ref() {
             geo.size.h -= crate::shell::PANEL_HEIGHT;
         }
         Some(geo)
+    }
+
+    pub fn locked(&self) -> bool {
+        self.shell.as_ref().is_some_and(|s| s.lock.is_some())
     }
 
     /// The surface under `pos`: layer surfaces above windows, then windows
@@ -202,7 +276,10 @@ impl Ferrite {
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
         use smithay::wayland::shell::wlr_layer::Layer;
-        let output = self.output()?;
+        if self.locked() {
+            return None;
+        }
+        let output = self.output_at(pos)?;
         let out_geo = self.space.output_geometry(&output)?;
         let layers = layer_map_for_output(&output);
         let layer_hit = |layer: Layer| {
@@ -229,10 +306,7 @@ impl Ferrite {
     /// The window with keyboard focus.
     pub fn focused_window(&self) -> Option<Window> {
         let focus = self.seat.get_keyboard()?.current_focus()?;
-        self.space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &focus))
-            .cloned()
+        self.space.elements().find(|w| focus.is_window(w)).cloned()
     }
 
     /// Give keyboard focus to `window` and raise it.
@@ -242,7 +316,10 @@ impl Ferrite {
         match &window {
             Some(w) => {
                 self.space.raise_element(w, true);
-                keyboard.set_focus(self, w.toplevel().map(|t| t.wl_surface().clone()), serial);
+                if let (Some(xwm), Some(x)) = (self.xwm.as_mut(), w.x11_surface()) {
+                    let _ = xwm.raise_window(x);
+                }
+                keyboard.set_focus(self, Focus::of_window(w), serial);
             }
             None => keyboard.set_focus(self, None, serial),
         }
@@ -258,6 +335,15 @@ impl Ferrite {
     }
 }
 
+/// The middle of a rectangle.
+pub fn center(r: Rectangle<i32, Logical>) -> Point<f64, Logical> {
+    (
+        r.loc.x as f64 + r.size.w as f64 / 2.0,
+        r.loc.y as f64 + r.size.h as f64 / 2.0,
+    )
+        .into()
+}
+
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
@@ -266,4 +352,92 @@ pub struct ClientState {
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+/// What has keyboard focus: a Wayland surface or an X11 window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Focus {
+    Surface(WlSurface),
+    X11(X11Surface),
+}
+
+impl Focus {
+    pub fn of_window(w: &Window) -> Option<Focus> {
+        if let Some(x) = w.x11_surface() {
+            return Some(Focus::X11(x.clone()));
+        }
+        w.toplevel().map(|t| Focus::Surface(t.wl_surface().clone()))
+    }
+
+    pub fn is_window(&self, w: &Window) -> bool {
+        match self {
+            Focus::Surface(s) => w.toplevel().is_some_and(|t| t.wl_surface() == s),
+            Focus::X11(x) => w.x11_surface() == Some(x),
+        }
+    }
+}
+
+impl IsAlive for Focus {
+    fn alive(&self) -> bool {
+        match self {
+            Focus::Surface(s) => s.alive(),
+            Focus::X11(x) => x.alive(),
+        }
+    }
+}
+
+impl WaylandFocus for Focus {
+    fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
+        match self {
+            Focus::Surface(s) => Some(Cow::Borrowed(s)),
+            Focus::X11(x) => x.wl_surface().map(Cow::Owned),
+        }
+    }
+}
+
+impl KeyboardTarget<Ferrite> for Focus {
+    fn enter(
+        &self,
+        seat: &Seat<Ferrite>,
+        data: &mut Ferrite,
+        keys: Vec<KeysymHandle<'_>>,
+        serial: Serial,
+    ) {
+        match self {
+            Focus::Surface(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
+            Focus::X11(x) => KeyboardTarget::enter(x, seat, data, keys, serial),
+        }
+    }
+    fn leave(&self, seat: &Seat<Ferrite>, data: &mut Ferrite, serial: Serial) {
+        match self {
+            Focus::Surface(s) => KeyboardTarget::leave(s, seat, data, serial),
+            Focus::X11(x) => KeyboardTarget::leave(x, seat, data, serial),
+        }
+    }
+    fn key(
+        &self,
+        seat: &Seat<Ferrite>,
+        data: &mut Ferrite,
+        key: KeysymHandle<'_>,
+        state: smithay::backend::input::KeyState,
+        serial: Serial,
+        time: u32,
+    ) {
+        match self {
+            Focus::Surface(s) => KeyboardTarget::key(s, seat, data, key, state, serial, time),
+            Focus::X11(x) => KeyboardTarget::key(x, seat, data, key, state, serial, time),
+        }
+    }
+    fn modifiers(
+        &self,
+        seat: &Seat<Ferrite>,
+        data: &mut Ferrite,
+        modifiers: ModifiersState,
+        serial: Serial,
+    ) {
+        match self {
+            Focus::Surface(s) => KeyboardTarget::modifiers(s, seat, data, modifiers, serial),
+            Focus::X11(x) => KeyboardTarget::modifiers(x, seat, data, modifiers, serial),
+        }
+    }
 }

@@ -6,8 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-smithay = { version = "0.7", default-features = false, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "renderer_gl", "use_system_lib", "wayland_frontend", "desktop"] }
+smithay = { version = "0.7", default-features = false, features = ["backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "renderer_gl", "use_system_lib", "wayland_frontend", "desktop", "xwayland"] }
 ferrite-ui = { path = "../ferrite-ui", default-features = false }
+ferrite-config = { path = "../ferrite-config" }
+zbus = "5"
 tiny-skia = "0.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing = "0.1"

@@ -11,12 +11,16 @@
 //! Shortcuts are listed in input.rs.
 
 mod apps;
+mod desktop;
 mod handlers;
 mod input;
+mod notify;
+mod pam;
 mod shell;
 mod state;
 mod udev;
 mod wm;
+mod xwayland;
 
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -60,6 +64,15 @@ fn main() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--screenshot") {
+        // Render the shell offscreen (no display needed) for design review.
+        let dir = args.get(1).cloned().unwrap_or_else(|| ".".into());
+        if let Err(e) = shell::screenshots(std::path::Path::new(&dir)) {
+            eprintln!("ferrite-comp: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let desktop = args.first().is_some_and(|a| a == "--desktop");
     if desktop {
         args.remove(0);
@@ -103,6 +116,8 @@ fn main() {
         }
     }
     if desktop {
+        xwayland::start(&mut state);
+        notify::start(&mut state);
         // Let D-Bus activated and systemd --user services find the display.
         spawn(
             "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
@@ -130,10 +145,8 @@ fn main() {
     event_loop
         .run(Some(Duration::from_millis(16)), &mut state, |state| {
             state.space.refresh();
-            if let Some(shell) = state.shell.as_mut()
-                && shell.tick()
-            {
-                state.needs_redraw = true;
+            if state.desktop() {
+                state.tick_desktop();
             }
             state.popups.cleanup();
             state.render_if_needed();

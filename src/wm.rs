@@ -33,6 +33,16 @@ pub struct Edges {
 }
 
 impl Edges {
+    pub fn from_x11(e: smithay::xwayland::xwm::ResizeEdge) -> Self {
+        use smithay::xwayland::xwm::ResizeEdge as R;
+        Edges {
+            left: matches!(e, R::Left | R::TopLeft | R::BottomLeft),
+            right: matches!(e, R::Right | R::TopRight | R::BottomRight),
+            top: matches!(e, R::Top | R::TopLeft | R::TopRight),
+            bottom: matches!(e, R::Bottom | R::BottomLeft | R::BottomRight),
+        }
+    }
+
     fn from_xdg(e: xdg_toplevel::ResizeEdge) -> Self {
         use xdg_toplevel::ResizeEdge as R;
         Edges {
@@ -111,6 +121,10 @@ pub fn win_state(w: &Window) -> &RefCell<WinState> {
 }
 
 pub fn title(w: &Window) -> String {
+    if let Some(x) = w.x11_surface() {
+        let t = x.title();
+        return if t.is_empty() { x.class() } else { t };
+    }
     let Some(t) = w.toplevel() else {
         return String::new();
     };
@@ -126,6 +140,9 @@ pub fn title(w: &Window) -> String {
 }
 
 pub fn app_id(w: &Window) -> String {
+    if let Some(x) = w.x11_surface() {
+        return x.class();
+    }
     let Some(t) = w.toplevel() else {
         return String::new();
     };
@@ -142,12 +159,18 @@ pub fn app_id(w: &Window) -> String {
 }
 
 pub fn is_maximized(w: &Window) -> bool {
+    if let Some(x) = w.x11_surface() {
+        return x.is_maximized();
+    }
     w.toplevel().is_some_and(|t| {
         t.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Maximized))
     })
 }
 
 pub fn is_fullscreen(w: &Window) -> bool {
+    if let Some(x) = w.x11_surface() {
+        return x.is_fullscreen();
+    }
     w.toplevel().is_some_and(|t| {
         t.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Fullscreen))
     })
@@ -155,9 +178,9 @@ pub fn is_fullscreen(w: &Window) -> bool {
 
 /// The three titlebar buttons (close, maximize, minimize) in titlebar coordinates.
 pub fn button_rects(width: i32) -> [(Part, Rectangle<i32, Logical>); 3] {
-    let (bw, bh, gap) = (32, 26, 4);
+    let (bw, bh, gap) = (30, 30, 0);
     let y = (TITLEBAR - bh) / 2;
-    let x0 = width - 8 - bw;
+    let x0 = width - 6 - bw;
     [
         (Part::Close, Rectangle::new((x0, y).into(), (bw, bh).into())),
         (
@@ -174,11 +197,38 @@ pub fn button_rects(width: i32) -> [(Part, Rectangle<i32, Logical>); 3] {
 impl Ferrite {
     /// Draw a titlebar for this window?
     pub fn has_ssd(&self, w: &Window) -> bool {
-        self.desktop()
-            && !is_fullscreen(w)
-            && w.toplevel().is_some_and(|t| {
-                t.with_pending_state(|s| s.decoration_mode) == Some(DecorationMode::ServerSide)
-            })
+        if !self.desktop() || is_fullscreen(w) {
+            return false;
+        }
+        if let Some(x) = w.x11_surface() {
+            return !x.is_override_redirect() && !x.is_decorated() && !x.is_popup();
+        }
+        w.toplevel().is_some_and(|t| {
+            t.with_pending_state(|s| s.decoration_mode) == Some(DecorationMode::ServerSide)
+        })
+    }
+
+    /// Put a window at `loc` (X11 windows are told where they are).
+    pub fn map_window(&mut self, w: &Window, loc: Point<i32, Logical>, activate: bool) {
+        self.space.map_element(w.clone(), loc, activate);
+        if let Some(x) = w.x11_surface()
+            && !x.is_override_redirect()
+        {
+            let _ = x.configure(Rectangle::new(loc, x.geometry().size));
+        }
+    }
+
+    /// Ask a window for a new size.
+    pub fn request_size(&mut self, w: &Window, size: Size<i32, Logical>) {
+        if let Some(x) = w.x11_surface() {
+            let loc = self.space.element_location(w).unwrap_or_default();
+            let _ = x.configure(Rectangle::new(loc, size));
+        } else if let Some(t) = w.toplevel() {
+            t.with_pending_state(|s| s.size = Some(size));
+            if t.is_initial_configure_sent() {
+                t.send_pending_configure();
+            }
+        }
     }
 
     /// What is at `pos`, top-most window first.
@@ -304,11 +354,11 @@ impl Ferrite {
                     return;
                 }
                 let mut loc = *start_loc + delta.to_i32_round();
-                if let Some(work) = self.work_area() {
+                if let Some(work) = self.work_area_at(pos) {
                     let top = work.loc.y + if self.has_ssd(&window) { TITLEBAR } else { 0 };
                     loc.y = loc.y.clamp(top, work.loc.y + work.size.h - 8);
                 }
-                self.space.map_element(window, loc, true);
+                self.map_window(&window, loc, true);
             }
             Grab::Resize {
                 window,
@@ -331,10 +381,8 @@ impl Ferrite {
                     h -= dy;
                 }
                 let size: Size<i32, Logical> = (w.max(MIN_SIZE.0), h.max(MIN_SIZE.1)).into();
-                if let Some(t) = window.toplevel() {
-                    t.with_pending_state(|s| s.size = Some(size));
-                    t.send_pending_configure();
-                }
+                let window = window.clone();
+                self.request_size(&window, size);
             }
         }
         self.needs_redraw = true;
@@ -373,7 +421,7 @@ impl Ferrite {
         if edges.top {
             loc.y = start_geo.loc.y + start_geo.size.h - size.h;
         }
-        self.space.map_element(window.clone(), loc, false);
+        self.map_window(window, loc, false);
     }
 
     pub fn toggle_maximize(&mut self, window: &Window) {
@@ -385,12 +433,21 @@ impl Ferrite {
     }
 
     pub fn maximize(&mut self, window: &Window) {
-        let (Some(work), Some(geo)) = (self.work_area(), self.space.element_geometry(window))
-        else {
+        let Some(geo) = self.space.element_geometry(window) else {
+            return;
+        };
+        let Some(work) = self.work_area_at(crate::state::center(geo)) else {
             return;
         };
         let tb = if self.has_ssd(window) { TITLEBAR } else { 0 };
         win_state(window).borrow_mut().restore = Some(geo);
+        if let Some(x) = window.x11_surface() {
+            let _ = x.set_maximized(true);
+            let _ = x.configure(Rectangle::new(
+                (work.loc.x, work.loc.y + tb).into(),
+                (work.size.w, work.size.h - tb).into(),
+            ));
+        }
         if let Some(t) = window.toplevel() {
             t.with_pending_state(|s| {
                 s.states.set(xdg_toplevel::State::Maximized);
@@ -408,6 +465,13 @@ impl Ferrite {
 
     pub fn unmaximize(&mut self, window: &Window, at: Option<Point<i32, Logical>>) {
         let restore = win_state(window).borrow_mut().restore.take();
+        if let Some(x) = window.x11_surface() {
+            let _ = x.set_maximized(false);
+            if let Some(r) = restore {
+                let loc = at.unwrap_or(r.loc);
+                let _ = x.configure(Rectangle::new(loc, r.size));
+            }
+        }
         if let Some(t) = window.toplevel() {
             t.with_pending_state(|s| {
                 s.states.unset(xdg_toplevel::State::Maximized);
@@ -442,7 +506,7 @@ impl Ferrite {
                 .borrow()
                 .last_loc
                 .unwrap_or_else(|| (100, 100).into());
-            self.space.map_element(window.clone(), loc, true);
+            self.map_window(window, loc, true);
         }
         self.focus_window(Some(window.clone()));
     }
@@ -460,11 +524,18 @@ impl Ferrite {
         if let Some(t) = window.toplevel() {
             t.send_close();
         }
+        if let Some(x) = window.x11_surface() {
+            let _ = x.close();
+        }
     }
 
     /// Alt+Tab: bring the bottom-most window to the top.
     pub fn cycle_focus(&mut self) {
-        let next = self.space.elements().next().cloned();
+        let next = self
+            .space
+            .elements()
+            .find(|w| self.windows.contains(w))
+            .cloned();
         if next.is_some() {
             self.focus_window(next);
         }
@@ -473,11 +544,14 @@ impl Ferrite {
     /// Where a new window goes: centered in the work area, cascading.
     pub fn place(&mut self, window: &Window) {
         let size = window.geometry().size;
-        let Some(work) = self.work_area() else {
+        let pointer = self.seat.get_pointer().unwrap().current_location();
+        let Some(work) = self.work_area_at(pointer) else {
             return;
         };
         let tb = if self.has_ssd(window) { TITLEBAR } else { 0 };
         if self.desktop() && (size.w > work.size.w || size.h + tb > work.size.h) {
+            let loc = (work.loc.x, work.loc.y + tb).into();
+            self.map_window(window, loc, true);
             self.maximize(window);
             return;
         }
@@ -485,7 +559,7 @@ impl Ferrite {
         let offset = if self.desktop() { n * 28 } else { 0 };
         let x = work.loc.x + (work.size.w - size.w).max(0) / 2 + offset;
         let y = work.loc.y + tb + (work.size.h - tb - size.h).max(0) / 2 + offset;
-        self.space.map_element(window.clone(), (x, y), true);
+        self.map_window(window, (x, y).into(), true);
     }
 
     /// Remove a closed window from our lists.

@@ -1,26 +1,36 @@
 //! The desktop shell, drawn by the compositor itself with ferrite-ui:
 //! wallpaper, bottom panel (launcher button, task list, clock, power),
-//! the app launcher, the power menu and window titlebars.
+//! the app launcher, the power menu, window titlebars, notification toasts
+//! and the lock screen.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
     utils::{Logical, Point, Rectangle, Transform},
 };
 
+use ferrite_ui::theme::text;
 use ferrite_ui::{
-    ButtonKind, Color, FontWeight, Image, Input, Key, Rect, TextEngine, Theme, Ui, UiMemory,
-    canvas, paint,
+    ButtonKind, Color, FontWeight, Glyph, Image, Input, Key, Rect, TextEngine, Theme, Ui, UiMemory,
+    canvas, elevation, paint, radius, size, space,
 };
 
 use crate::apps::{self, AppEntry};
+use crate::notify::{Closed, Note};
 use crate::wm::{self, Part, TITLEBAR, TitlebarKey};
 
 pub const PANEL_HEIGHT: i32 = 48;
-const LAUNCHER_SIZE: (i32, i32) = (460, 560);
-const POWER_SIZE: (i32, i32) = (240, 176);
+const LAUNCHER_SIZE: (i32, i32) = (440, 540);
+const POWER_SIZE: (i32, i32) = power_size();
+const TOAST_WIDTH: i32 = 372;
+/// Gap between popups and the screen edge or the panel.
+const MARGIN: i32 = 10;
+/// Most toasts on screen at once; older ones are dismissed.
+const MAX_TOASTS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
@@ -34,9 +44,14 @@ pub enum Action {
     Launch(String),
     /// Panel task button for window #n of `Ferrite::windows`.
     Task(usize),
+    Lock,
     LogOut,
     Restart,
     PowerOff,
+    /// The lock screen accepted the password.
+    Unlocked,
+    NoteGone(u32, Closed),
+    NoteInvoked(u32, String),
 }
 
 /// One task button's worth of window info.
@@ -57,6 +72,7 @@ pub struct Region {
     pub input: Input,
     press: Option<(f32, f32)>,
     pub dirty: bool,
+    last_draw: Instant,
 }
 
 impl Region {
@@ -72,6 +88,7 @@ impl Region {
             input: Input::default(),
             press: None,
             dirty: true,
+            last_draw: Instant::now(),
         }
     }
 
@@ -145,6 +162,12 @@ impl Region {
             Ok::<_, ()>(vec![Rectangle::from_size((w as i32, h as i32).into())])
         });
         self.dirty = false;
+        self.last_draw = Instant::now();
+    }
+
+    /// Something in it animates (caret, spinner) and is due for a frame.
+    fn wants_frame(&self) -> bool {
+        self.mem.animating && self.last_draw.elapsed() >= Duration::from_millis(100)
     }
 }
 
@@ -174,13 +197,58 @@ pub struct Shell {
     theme: Theme,
     pub panel: Region,
     pub menu: Option<(Menu, Region)>,
-    pub wallpaper: Option<(Rectangle<i32, Logical>, MemoryRenderBuffer)>,
+    /// One per output.
+    pub wallpapers: Vec<(Rectangle<i32, Logical>, MemoryRenderBuffer)>,
+    wallpaper_name: String,
+    /// The primary output (panel, menus, toasts, lock screen).
+    primary: Rectangle<i32, Logical>,
     apps: Vec<AppEntry>,
     query: String,
     selected: usize,
     tasks: Vec<Task>,
-    minute: String,
+    clock_format: String,
+    clock: String,
     icons: Icons,
+    pub toasts: Vec<Toast>,
+    pub lock: Option<LockScreen>,
+    /// Things that happened outside of drawing (expired toasts, unlock).
+    events: Vec<Action>,
+    /// Shadows under windows (focused, unfocused), menus and toasts.
+    pub shadows: Shadows,
+}
+
+pub struct Shadows {
+    pub window: ShadowTex,
+    pub window_inactive: ShadowTex,
+    pub menu: ShadowTex,
+    pub toast: ShadowTex,
+}
+
+impl Shadows {
+    fn new() -> Self {
+        Self {
+            window: ShadowTex::new(WINDOW_RADIUS, elevation::HIGH),
+            window_inactive: ShadowTex::new(WINDOW_RADIUS, elevation::MID),
+            menu: ShadowTex::new(radius::XL, elevation::HIGH),
+            toast: ShadowTex::new(radius::L, elevation::MID),
+        }
+    }
+}
+
+pub struct Toast {
+    pub note: Note,
+    pub region: Region,
+    until: Option<Instant>,
+}
+
+pub struct LockScreen {
+    pub region: Region,
+    backdrop: Option<Image>,
+    password: String,
+    error: Option<String>,
+    checking: Option<Receiver<bool>>,
+    user: String,
+    name: String,
 }
 
 /// Loaded icons by (name, pixel size); None = looked for, not found.
@@ -202,33 +270,175 @@ fn draw_icon(ui: &mut Ui, img: Option<&Arc<Image>>, name: &str, r: Rect) {
 }
 
 impl Shell {
-    pub fn new() -> Self {
-        Self {
+    pub fn new(cfg: &ferrite_config::Config) -> Self {
+        let mut shell = Self {
             text: TextEngine::new(),
             theme: Theme::default(),
             panel: Region::new(Rectangle::default()),
             menu: None,
-            wallpaper: None,
+            wallpapers: Vec::new(),
+            wallpaper_name: String::new(),
+            primary: Rectangle::default(),
             apps: apps::load(),
             query: String::new(),
             selected: 0,
             tasks: Vec::new(),
-            minute: String::new(),
+            clock_format: String::new(),
+            clock: String::new(),
             icons: HashMap::new(),
+            toasts: Vec::new(),
+            lock: None,
+            events: Vec::new(),
+            shadows: Shadows::new(),
+        };
+        shell.set_config(cfg);
+        shell
+    }
+
+    /// Apply desktop settings (accent, wallpaper, clock).
+    pub fn set_config(&mut self, cfg: &ferrite_config::Config) {
+        self.theme = Theme::with_accent(cfg.accent());
+        let a = &cfg.appearance;
+        self.clock_format = match (a.clock_24h, a.clock_seconds) {
+            (true, false) => "%H:%M",
+            (true, true) => "%H:%M:%S",
+            (false, false) => "%-I:%M %p",
+            (false, true) => "%-I:%M:%S %p",
+        }
+        .into();
+        if self.wallpaper_name != a.wallpaper {
+            self.wallpaper_name = a.wallpaper.clone();
+            let name = self.wallpaper_name.clone();
+            for (r, buf) in self.wallpapers.iter_mut() {
+                *buf = wallpaper(r.size.w, r.size.h, &name);
+            }
+        }
+        self.panel.dirty = true;
+        if let Some((_, r)) = self.menu.as_mut() {
+            r.dirty = true;
+        }
+        for t in &mut self.toasts {
+            t.region.dirty = true;
+        }
+        if let Some(l) = self.lock.as_mut() {
+            l.region.dirty = true;
         }
     }
 
-    /// Lay the shell out on an output of this geometry.
-    pub fn set_output(&mut self, out: Rectangle<i32, Logical>) {
+    /// Lay the shell out: panel, menus, toasts and lock screen on `primary`,
+    /// a wallpaper on every output.
+    pub fn set_outputs(
+        &mut self,
+        primary: Rectangle<i32, Logical>,
+        all: &[Rectangle<i32, Logical>],
+    ) {
+        self.primary = primary;
         let rect = Rectangle::new(
-            (out.loc.x, out.loc.y + out.size.h - PANEL_HEIGHT).into(),
-            (out.size.w, PANEL_HEIGHT).into(),
+            (primary.loc.x, primary.loc.y + primary.size.h - PANEL_HEIGHT).into(),
+            (primary.size.w, PANEL_HEIGHT).into(),
         );
         if self.panel.rect != rect {
             self.panel = Region::new(rect);
+            self.menu = None;
         }
-        if self.wallpaper.as_ref().map(|(r, _)| *r) != Some(out) {
-            self.wallpaper = Some((out, wallpaper(out.size.w, out.size.h)));
+        let current: Vec<_> = self.wallpapers.iter().map(|(r, _)| *r).collect();
+        if current != all {
+            let mut old = std::mem::take(&mut self.wallpapers);
+            for r in all {
+                let reuse = old
+                    .iter()
+                    .position(|(o, _)| o.size == r.size)
+                    .map(|i| old.remove(i).1);
+                let buf =
+                    reuse.unwrap_or_else(|| wallpaper(r.size.w, r.size.h, &self.wallpaper_name));
+                self.wallpapers.push((*r, buf));
+            }
+        }
+        if let Some(l) = self.lock.as_mut()
+            && l.region.rect != primary
+        {
+            let focus = l.region.mem.focus;
+            l.region = Region::new(primary);
+            l.region.mem.focus = focus;
+            l.backdrop = Some(lock_backdrop(
+                primary.size.w,
+                primary.size.h,
+                &self.wallpaper_name,
+            ));
+        }
+        self.layout_toasts();
+    }
+
+    // ---------- lock screen ----------
+
+    pub fn lock_screen(&mut self) {
+        if self.lock.is_some() {
+            return;
+        }
+        self.menu = None;
+        let (user, name) = crate::pam::current_user();
+        let mut region = Region::new(self.primary);
+        region.mem.focus = Some(ferrite_ui::ui::id("Password"));
+        let size = self.primary.size;
+        self.lock = Some(LockScreen {
+            backdrop: Some(lock_backdrop(size.w, size.h, &self.wallpaper_name)),
+            region,
+            password: String::new(),
+            error: None,
+            checking: None,
+            user,
+            name,
+        });
+    }
+
+    // ---------- notifications ----------
+
+    pub fn notify(&mut self, note: Note) {
+        if let Some(t) = self.toasts.iter_mut().find(|t| t.note.id == note.id) {
+            t.until = note
+                .timeout
+                .map(|ms| Instant::now() + Duration::from_millis(ms));
+            t.note = note;
+            t.region.dirty = true;
+        } else {
+            let until = note
+                .timeout
+                .map(|ms| Instant::now() + Duration::from_millis(ms));
+            self.toasts.insert(
+                0,
+                Toast {
+                    note,
+                    region: Region::new(Rectangle::default()),
+                    until,
+                },
+            );
+            while self.toasts.len() > MAX_TOASTS {
+                let old = self.toasts.pop().unwrap();
+                self.events
+                    .push(Action::NoteGone(old.note.id, Closed::Dismissed));
+            }
+        }
+        self.layout_toasts();
+    }
+
+    /// The app closed a notification. True if it was showing.
+    pub fn close_note(&mut self, id: u32) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|t| t.note.id != id);
+        self.layout_toasts();
+        self.toasts.len() != before
+    }
+
+    fn layout_toasts(&mut self) {
+        let x = self.primary.loc.x + self.primary.size.w - TOAST_WIDTH - MARGIN - 4;
+        let mut y = self.primary.loc.y + MARGIN + 4;
+        for t in &mut self.toasts {
+            let h = toast_height(&t.note);
+            let rect = Rectangle::new((x, y).into(), (TOAST_WIDTH, h).into());
+            if t.region.rect != rect {
+                t.region = Region::new(rect);
+            }
+            y += h + MARGIN;
         }
     }
 
@@ -252,11 +462,11 @@ impl Shell {
             Menu::Power => POWER_SIZE,
         };
         let x = match menu {
-            Menu::Launcher => p.loc.x + 8,
-            Menu::Power => p.loc.x + p.size.w - w - 8,
+            Menu::Launcher => p.loc.x + MARGIN - 2,
+            Menu::Power => p.loc.x + p.size.w - w - MARGIN + 2,
         };
-        let h = h.min(p.loc.y - 16).max(100);
-        let rect = Rectangle::new((x, p.loc.y - 8 - h).into(), (w, h).into());
+        let h = h.min(p.loc.y - self.primary.loc.y - 2 * MARGIN).max(100);
+        let rect = Rectangle::new((x, p.loc.y - MARGIN - h).into(), (w, h).into());
         let mut region = Region::new(rect);
         if menu == Menu::Launcher {
             self.apps = apps::load();
@@ -273,20 +483,34 @@ impl Shell {
         }
     }
 
-    /// Is `p` on the shell (panel or an open menu)?
+    /// Is `p` on the shell (panel, an open menu, a toast)?
     pub fn contains(&self, p: Point<f64, Logical>) -> bool {
-        self.panel.contains(p) || self.menu.as_ref().is_some_and(|(_, r)| r.contains(p))
+        self.lock.is_some()
+            || self.panel.contains(p)
+            || self.menu.as_ref().is_some_and(|(_, r)| r.contains(p))
+            || self.toasts.iter().any(|t| t.region.contains(p))
     }
 
     pub fn pointer(&mut self, p: Option<Point<f64, Logical>>) {
+        if let Some(l) = self.lock.as_mut() {
+            l.region.pointer(p);
+            return;
+        }
         self.panel.pointer(p);
         if let Some((_, r)) = self.menu.as_mut() {
             r.pointer(p);
+        }
+        for t in &mut self.toasts {
+            t.region.pointer(p);
         }
     }
 
     pub fn button(&mut self, p: Point<f64, Logical>, pressed: bool) {
         self.pointer(Some(p));
+        if let Some(l) = self.lock.as_mut() {
+            l.region.button(pressed);
+            return;
+        }
         if let Some((_, r)) = self.menu.as_mut()
             && (r.contains(p) || !pressed)
         {
@@ -295,10 +519,28 @@ impl Shell {
         if self.panel.contains(p) || !pressed {
             self.panel.button(pressed);
         }
+        for t in &mut self.toasts {
+            if t.region.contains(p) || !pressed {
+                t.region.button(pressed);
+            }
+        }
     }
 
-    /// Keyboard input while a menu is open.
+    /// Does the keyboard go to the shell (menu open or locked)?
+    pub fn wants_keys(&self) -> bool {
+        self.lock.is_some() || self.menu.is_some()
+    }
+
+    /// Keyboard input while a menu is open or the screen is locked.
     pub fn key(&mut self, key: Option<Key>, text: &str) {
+        if let Some(l) = self.lock.as_mut() {
+            if let Some(k) = key {
+                l.region.input.keys.push(k);
+            }
+            l.region.input.text.push_str(text);
+            l.region.dirty = true;
+            return;
+        }
         if let Some((_, r)) = self.menu.as_mut() {
             if let Some(k) = key {
                 r.input.keys.push(k);
@@ -308,19 +550,119 @@ impl Shell {
         }
     }
 
-    /// Update the clock; true if the panel needs a redraw.
+    /// Clock, toast timeouts, password check. True if something needs a redraw.
     pub fn tick(&mut self) -> bool {
-        let now = chrono::Local::now().format("%H:%M").to_string();
-        if now != self.minute {
-            self.minute = now;
+        let mut redraw = false;
+        let now = chrono::Local::now().format(&self.clock_format).to_string();
+        if now != self.clock {
+            self.clock = now;
             self.panel.dirty = true;
+            if let Some(l) = self.lock.as_mut() {
+                l.region.dirty = true;
+            }
         }
-        self.panel.dirty
+        let before = self.toasts.len();
+        let t0 = Instant::now();
+        let events = &mut self.events;
+        self.toasts.retain(|t| {
+            // Keep a toast while the pointer is on it.
+            let expired = t.until.is_some_and(|u| t0 >= u) && t.region.input.pointer.is_none();
+            if expired {
+                events.push(Action::NoteGone(t.note.id, Closed::Expired));
+            }
+            !expired
+        });
+        if self.toasts.len() != before {
+            self.layout_toasts();
+            redraw = true;
+        }
+        if let Some(l) = self.lock.as_mut()
+            && let Some(rx) = l.checking.as_ref()
+        {
+            match rx.try_recv() {
+                Ok(true) => {
+                    self.lock = None;
+                    self.events.push(Action::Unlocked);
+                    self.panel.dirty = true;
+                    redraw = true;
+                }
+                Ok(false) | Err(TryRecvError::Disconnected) => {
+                    l.checking = None;
+                    l.password.clear();
+                    l.error = Some("That password isn't right. Try again.".into());
+                    l.region.dirty = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        // Carets and spinners.
+        if let Some(l) = self.lock.as_mut() {
+            if l.region.wants_frame() {
+                l.region.dirty = true;
+            }
+        } else if let Some((_, r)) = self.menu.as_mut()
+            && r.wants_frame()
+        {
+            r.dirty = true;
+        }
+        redraw
+            || !self.events.is_empty()
+            || self.menu.as_ref().is_some_and(|(_, r)| r.dirty)
+            || self.panel.dirty
+            || self.lock.as_ref().is_some_and(|l| l.region.dirty)
+            || self.toasts.iter().any(|t| t.region.dirty)
     }
 
     /// Redraw whatever changed. Returns what the user clicked.
     pub fn update(&mut self, tasks: Vec<Task>) -> Vec<Action> {
-        let mut actions = Vec::new();
+        let mut actions = std::mem::take(&mut self.events);
+        if let Some(lock) = self.lock.as_mut() {
+            let LockScreen {
+                region,
+                backdrop,
+                password,
+                error,
+                checking,
+                user,
+                name,
+            } = lock;
+            if region.dirty {
+                let mut submit = false;
+                let now = chrono::Local::now();
+                let date = now.format("%A %-d %B").to_string();
+                let clock = &self.clock;
+                let busy = checking.is_some();
+                region.draw(
+                    &mut self.text,
+                    &self.theme,
+                    Color::hex(0x0b0907),
+                    |ui, _| {
+                        draw_lock(
+                            ui,
+                            backdrop.as_ref(),
+                            clock,
+                            &date,
+                            name,
+                            password,
+                            error,
+                            busy,
+                            &mut submit,
+                        )
+                    },
+                );
+                if submit && !busy && !password.is_empty() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let (u, pw) = (user.clone(), std::mem::take(password));
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::pam::authenticate(&u, &pw));
+                    });
+                    *checking = Some(rx);
+                    *error = None;
+                    region.dirty = true;
+                }
+            }
+            return actions;
+        }
         if tasks != self.tasks {
             self.tasks = tasks;
             self.panel.dirty = true;
@@ -335,6 +677,8 @@ impl Shell {
             selected,
             tasks,
             icons,
+            toasts,
+            clock,
             ..
         } = self;
         let task_icons: Vec<Option<Arc<Image>>> = tasks
@@ -363,18 +707,43 @@ impl Shell {
         }
         if panel.dirty {
             let open = menu.as_ref().map(|(m, _)| *m);
-            let clear = Color::hex(0x1a1411);
+            let clear = theme.chrome;
             panel.draw(text, theme, clear, |ui, clicks| {
                 draw_panel(
                     ui,
                     clicks,
                     tasks,
                     &task_icons,
+                    clock,
                     open,
                     &mut actions,
                     &mut toggle,
                 )
             });
+        }
+        for t in toasts.iter_mut().filter(|t| t.region.dirty) {
+            let name = if t.note.icon.is_empty() {
+                t.note.app.to_lowercase()
+            } else {
+                t.note.icon.clone()
+            };
+            let img = icon(icons, &name, 72);
+            let note = &t.note;
+            t.region
+                .draw(text, theme, theme.bg.with_alpha(0), |ui, clicks| {
+                    draw_toast(ui, clicks, note, img.as_ref(), &mut actions)
+                });
+        }
+        let gone: Vec<u32> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::NoteGone(id, _) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if !gone.is_empty() {
+            self.toasts.retain(|t| !gone.contains(&t.note.id));
+            self.layout_toasts();
         }
         if let Some(t) = toggle {
             match t {
@@ -385,7 +754,11 @@ impl Shell {
         if actions.iter().any(|a| {
             matches!(
                 a,
-                Action::Launch(_) | Action::LogOut | Action::Restart | Action::PowerOff
+                Action::Launch(_)
+                    | Action::Lock
+                    | Action::LogOut
+                    | Action::Restart
+                    | Action::PowerOff
             )
         }) {
             self.close_menu();
@@ -425,6 +798,7 @@ fn draw_panel(
     clicks: &Clicks,
     tasks: &[Task],
     task_icons: &[Option<Arc<Image>>],
+    time: &str,
     open: Option<Menu>,
     actions: &mut Vec<Action>,
     toggle: &mut Option<Option<Menu>>,
@@ -433,116 +807,131 @@ fn draw_panel(
     let w = ui.width();
     let h = PANEL_HEIGHT as f32;
     ui.fill(Rect::new(0.0, 0.0, w, 1.0), 0.0, t.border);
+    let by = (h - size::CONTROL) / 2.0;
 
     // Launcher button
-    let lb = Rect::new(8.0, 6.0, 44.0, 36.0);
+    let lb = Rect::new(space::S, by, 44.0, size::CONTROL);
     let lit = open == Some(Menu::Launcher);
-    if lit || clicks.hovered(lb) {
-        ui.fill(
-            lb,
-            8.0,
-            if lit {
-                t.surface_hover.mix(t.accent, 0.25)
-            } else {
-                t.surface_hover
-            },
-        );
+    if lit {
+        ui.fill(lb, radius::M, t.accent_subtle);
+    } else if clicks.hovered(lb) {
+        ui.fill(lb, radius::M, t.surface_hover);
     }
-    ui.logo(lb.x + lb.w / 2.0, lb.y + lb.h / 2.0, 24.0);
+    ui.logo(lb.x + lb.w / 2.0, lb.y + lb.h / 2.0, 22.0);
     if clicks.clicked(lb) {
         *toggle = Some(Some(Menu::Launcher));
     }
+    ui.fill(
+        Rect::new(lb.right() + space::S, by + 8.0, 1.0, size::CONTROL - 16.0),
+        0.0,
+        t.separator,
+    );
 
     // Power button and clock on the right
-    let pb = Rect::new(w - 52.0, 6.0, 44.0, 36.0);
+    let pb = Rect::new(w - space::S - 40.0, by, 40.0, size::CONTROL);
     let plit = open == Some(Menu::Power);
-    if plit || clicks.hovered(pb) {
-        ui.fill(pb, 8.0, t.surface_hover);
+    if plit {
+        ui.fill(pb, radius::M, t.accent_subtle);
+    } else if clicks.hovered(pb) {
+        ui.fill(pb, radius::M, t.surface_hover);
     }
-    power_icon(
-        ui,
-        pb.x + pb.w / 2.0,
-        pb.y + pb.h / 2.0,
+    ui.glyph(
+        Glyph::Power,
+        pb.center(18.0, 18.0),
         if plit { t.accent } else { t.text },
     );
     if clicks.clicked(pb) {
         *toggle = Some(Some(Menu::Power));
     }
     let now = chrono::Local::now();
-    let time = now.format("%H:%M").to_string();
     let date = now.format("%a %-d %b").to_string();
-    let (tw, _) = ui.measure(&time, 15.0, FontWeight::Medium);
-    let (dw, _) = ui.measure(&date, 12.0, FontWeight::Regular);
-    let right = pb.x - 12.0;
+    let (tw, _) = ui.measure(time, text::BODY, FontWeight::Medium);
+    let (dw, _) = ui.measure(&date, text::CAPTION, FontWeight::Regular);
+    let cw = tw.max(dw);
+    let right = pb.x - space::M;
     ui.draw_text(
-        &time,
-        right - tw.max(dw) + (tw.max(dw) - tw) / 2.0,
+        time,
+        right - cw + (cw - tw) / 2.0,
         6.0,
-        15.0,
+        text::BODY,
         FontWeight::Medium,
         t.text,
     );
     ui.draw_text(
         &date,
-        right - tw.max(dw) + (tw.max(dw) - dw) / 2.0,
+        right - cw + (cw - dw) / 2.0,
         26.0,
-        12.0,
+        text::CAPTION,
         FontWeight::Regular,
         t.text_dim,
     );
-    let clock_left = right - tw.max(dw) - 16.0;
+    let clock_left = right - cw - space::L;
 
     // Task buttons
-    let x0 = 64.0;
+    let x0 = lb.right() + space::L + 1.0;
     let avail = (clock_left - x0).max(0.0);
     if !tasks.is_empty() {
-        let bw = (avail / tasks.len() as f32).min(220.0);
+        let bw = (avail / tasks.len() as f32).min(200.0);
         for (i, task) in tasks.iter().enumerate() {
-            let r = Rect::new(x0 + i as f32 * bw, 6.0, bw - 6.0, h - 12.0);
-            if r.w < 24.0 {
+            let r = Rect::new(x0 + i as f32 * bw, by, bw - space::XS, size::CONTROL);
+            if r.w < 28.0 {
                 break;
             }
             let hovered = clicks.hovered(r);
-            if task.active || hovered {
-                ui.fill(
-                    r,
-                    8.0,
-                    if task.active {
-                        t.surface_hover
-                    } else {
-                        t.surface
-                    },
-                );
+            if task.active {
+                ui.fill(r, radius::M, t.surface_active);
+            } else if hovered {
+                ui.fill(r, radius::M, t.surface_hover);
             }
             if task.active {
                 ui.fill(
-                    Rect::new(r.x + r.w / 2.0 - 12.0, r.bottom() - 3.0, 24.0, 3.0),
-                    1.5,
+                    Rect::new(r.x + r.w / 2.0 - 8.0, r.bottom() - 3.0, 16.0, 2.0),
+                    1.0,
                     t.accent,
                 );
             }
-            let color = if task.minimized { t.text_dim } else { t.text };
+            let color = if task.minimized {
+                t.text_faint
+            } else if task.active {
+                t.text
+            } else {
+                t.text.mix(t.text_dim, 0.4)
+            };
             draw_icon(
                 ui,
                 task_icons.get(i).and_then(Option::as_ref),
                 &task.title,
-                Rect::new(r.x + 10.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0),
+                Rect::new(r.x + space::S + 2.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0),
             );
-            let label = fit(ui, &task.title, r.w - 48.0, 14.0, FontWeight::Regular);
-            ui.draw_text(
-                &label,
-                r.x + 38.0,
-                r.y + 9.0,
-                14.0,
-                FontWeight::Regular,
-                color,
-            );
+            if r.w > 64.0 {
+                ui.text_in(
+                    &task.title,
+                    Rect::new(r.x + 38.0, r.y, r.w - 38.0 - space::S, r.h),
+                    text::SMALL,
+                    if task.active {
+                        FontWeight::Medium
+                    } else {
+                        FontWeight::Regular
+                    },
+                    color,
+                    false,
+                );
+            }
             if clicks.clicked(r) {
                 actions.push(Action::Task(i));
                 *toggle = Some(None);
             }
         }
     }
+}
+
+/// The background of a popup surface (menus, the launcher, notifications).
+/// Its shadow is drawn by the compositor.
+fn popup_background(ui: &mut Ui, rad: f32, border: Color) {
+    let t = ui.theme.clone();
+    let full = Rect::new(0.0, 0.0, ui.width(), ui.area.h);
+    ui.fill(full, rad, t.chrome.mix(t.surface, 0.5));
+    ui.stroke(full, rad, 1.0, border);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,15 +946,22 @@ fn draw_launcher(
     toggle: &mut Option<Option<Menu>>,
 ) {
     let t = ui.theme.clone();
+    popup_background(ui, radius::XL, t.border.mix(t.text, 0.06));
     let full = Rect::new(0.0, 0.0, ui.width(), ui.area.h);
-    ui.fill(full, 14.0, t.bg);
-    ui.stroke(full.shrink(0.5), 14.0, 1.0, t.border);
-    let inner = full.shrink(18.0);
+    let inner = full.shrink(space::M);
     let input = ui.input.clone();
     ui.scope(inner, |ui| {
-        if ui.text_field("Search", query, "Type to search apps", false) {
+        let sr = ui.allocate(size::CONTROL + 4.0);
+        if ui.text_field_at("Search", sr, query, "Search apps", false) {
             *selected = 0;
         }
+        // Search icon on the right of the field.
+        ui.glyph(
+            Glyph::Search,
+            Rect::new(sr.right() - 30.0, sr.y + (sr.h - 16.0) / 2.0, 16.0, 16.0),
+            t.text_faint,
+        );
+        ui.space(space::M);
         let q = query.to_lowercase();
         let matches: Vec<&AppEntry> = apps
             .iter()
@@ -588,47 +984,69 @@ fn draw_launcher(
                 _ => {}
             }
         }
+        let label = if q.is_empty() { "All apps" } else { "Results" };
+        let lr = ui.allocate(18.0);
+        ui.draw_text(
+            label,
+            lr.x + space::S,
+            lr.y,
+            text::CAPTION,
+            FontWeight::Semibold,
+            t.text_dim,
+        );
+        ui.space(space::XS);
         if matches.is_empty() {
-            ui.dim("No apps match.");
+            ui.empty_state("No apps match", "Try another name.");
             return;
         }
-        const ROW: f32 = 60.0;
-        let rows = (((inner.bottom() - ui.cursor) / (ROW + 4.0)).floor() as usize).max(1);
+        const ROW: f32 = 52.0;
+        let rows = (((inner.bottom() - ui.cursor) / (ROW + space::XXS)).floor() as usize).max(1);
         let first = selected.saturating_sub(rows - 1);
         for (i, app) in matches.iter().enumerate().skip(first).take(rows) {
             let r = ui.allocate(ROW);
-            ui.space(4.0);
+            ui.space(space::XXS);
             let hovered = clicks.hovered(r);
             if i == *selected {
-                ui.fill(r, 10.0, t.accent.mix(t.surface, 0.8));
+                ui.fill(r, radius::M, t.accent_subtle);
             } else if hovered {
-                ui.fill(r, 10.0, t.surface_hover);
+                ui.fill(r, radius::M, t.surface_hover);
             }
-            let img = icon(icons, &app.icon, 40);
+            let img = icon(icons, &app.icon, 64);
             draw_icon(
                 ui,
                 img.as_ref(),
                 &app.name,
-                Rect::new(r.x + 10.0, r.y + 10.0, 40.0, 40.0),
+                Rect::new(r.x + space::S + 2.0, r.y + 10.0, 32.0, 32.0),
             );
-            let name = fit(ui, &app.name, r.w - 76.0, t.body, FontWeight::Medium);
-            ui.draw_text(
-                &name,
-                r.x + 64.0,
-                r.y + 10.0,
-                t.body,
-                FontWeight::Medium,
-                t.text,
-            );
-            let detail = fit(ui, &app.comment, r.w - 76.0, t.small, FontWeight::Regular);
-            ui.draw_text(
-                &detail,
-                r.x + 64.0,
-                r.y + 33.0,
-                t.small,
-                FontWeight::Regular,
-                t.text_dim,
-            );
+            let x = r.x + 54.0;
+            let tw = r.w - 54.0 - space::M;
+            if app.comment.is_empty() {
+                ui.text_in(
+                    &app.name,
+                    Rect::new(x, r.y, tw, r.h),
+                    text::BODY,
+                    FontWeight::Medium,
+                    t.text,
+                    false,
+                );
+            } else {
+                ui.text_in(
+                    &app.name,
+                    Rect::new(x, r.y + 7.0, tw, 20.0),
+                    text::BODY,
+                    FontWeight::Medium,
+                    t.text,
+                    false,
+                );
+                ui.text_in(
+                    &app.comment,
+                    Rect::new(x, r.y + 26.0, tw, 18.0),
+                    text::SMALL,
+                    FontWeight::Regular,
+                    t.text_dim,
+                    false,
+                );
+            }
             if clicks.clicked(r) {
                 actions.push(Action::Launch(app.command()));
             }
@@ -636,35 +1054,86 @@ fn draw_launcher(
     });
 }
 
+/// Power menu entries: (label, icon, destructive).
+const POWER_ITEMS: [(&str, Glyph, bool); 5] = [
+    ("Settings", Glyph::Gear, false),
+    ("Lock", Glyph::Lock, false),
+    ("Log out", Glyph::LogOut, false),
+    ("Restart", Glyph::Restart, false),
+    ("Shut down", Glyph::Power, true),
+];
+
+/// The power menu's size for its items (one separator before Restart).
+pub const fn power_size() -> (i32, i32) {
+    (220, 2 * 6 + 5 * 36 + 9)
+}
+
 fn draw_power(
     ui: &mut Ui,
-    _clicks: &Clicks,
+    clicks: &Clicks,
     actions: &mut Vec<Action>,
     toggle: &mut Option<Option<Menu>>,
 ) {
     let t = ui.theme.clone();
-    let full = Rect::new(0.0, 0.0, ui.width(), ui.area.h);
-    ui.fill(full, 14.0, t.bg);
-    ui.stroke(full.shrink(0.5), 14.0, 1.0, t.border);
-    let inner = full.shrink(12.0);
-    let bh = 44.0;
-    let items = [
-        ("Log out", ButtonKind::Secondary),
-        ("Restart", ButtonKind::Secondary),
-        ("Shut down", ButtonKind::Danger),
-    ];
-    for (i, (label, kind)) in items.into_iter().enumerate() {
-        let r = Rect::new(inner.x, inner.y + i as f32 * (bh + 8.0), inner.w, bh);
-        if ui.button_at(label, r, kind, true) {
+    popup_background(ui, radius::L, t.border.mix(t.text, 0.06));
+    let w = ui.width();
+    let mut y = 6.0;
+    for (i, (label, glyph, danger)) in POWER_ITEMS.into_iter().enumerate() {
+        if i == 3 {
+            ui.fill(
+                Rect::new(space::M, y + 4.0, w - 2.0 * space::M, 1.0),
+                0.0,
+                t.separator,
+            );
+            y += 9.0;
+        }
+        let r = Rect::new(6.0, y, w - 12.0, 36.0);
+        let hovered = clicks.hovered(r);
+        if hovered {
+            ui.fill(
+                r,
+                radius::S,
+                if danger { t.danger } else { t.surface_hover },
+            );
+        }
+        let fg = if hovered && danger {
+            Color::hex(0xffffff)
+        } else if danger {
+            t.danger.mix(t.text, 0.3)
+        } else {
+            t.text
+        };
+        ui.glyph(glyph, Rect::new(r.x + 10.0, r.y + 10.0, 16.0, 16.0), fg);
+        ui.text_in(
+            label,
+            Rect::new(r.x + 36.0, r.y, r.w - 44.0, r.h),
+            text::BODY,
+            FontWeight::Regular,
+            fg,
+            false,
+        );
+        if clicks.clicked(r) {
             actions.push(match i {
-                0 => Action::LogOut,
-                1 => Action::Restart,
+                0 => Action::Launch("ferrite-settings".into()),
+                1 => Action::Lock,
+                2 => Action::LogOut,
+                3 => Action::Restart,
                 _ => Action::PowerOff,
             });
         }
+        y += 36.0;
     }
     if ui.input.keys.contains(&Key::Escape) {
         *toggle = Some(None);
+    }
+}
+
+/// Titlebar colours, shared with the compositor's window outline.
+pub fn titlebar_color(t: &Theme, active: bool) -> Color {
+    if active {
+        Color::hex(0x221e1b)
+    } else {
+        t.chrome
     }
 }
 
@@ -672,30 +1141,52 @@ fn draw_titlebar(ui: &mut Ui, key: &TitlebarKey, img: Option<&Arc<Image>>) {
     let t = ui.theme.clone();
     let w = key.width as f32;
     let h = TITLEBAR as f32;
-    let bg = if key.active {
-        Color::hex(0x2b221c)
-    } else {
-        Color::hex(0x1f1916)
-    };
-    let radius = if key.maximized { 0.0 } else { 10.0 };
-    ui.fill(Rect::new(0.0, 0.0, w, h), radius, bg);
-    if radius > 0.0 {
-        ui.fill(Rect::new(0.0, h - radius, w, radius), 0.0, bg); // square bottom corners
+    let bg = titlebar_color(&t, key.active);
+    let rad = if key.maximized { 0.0 } else { WINDOW_RADIUS };
+    ui.fill_corners(Rect::new(0.0, 0.0, w, h), [rad, rad, 0.0, 0.0], bg);
+    // A faint top highlight, and a hairline between titlebar and content.
+    if !key.maximized {
+        ui.fill_corners(
+            Rect::new(0.0, 0.0, w, 1.0),
+            [rad, rad, 0.0, 0.0],
+            Color::hex(0xffffff).with_alpha(if key.active { 16 } else { 8 }),
+        );
     }
-    ui.fill(Rect::new(0.0, h - 1.0, w, 1.0), 0.0, t.border);
-    let fg = if key.active { t.text } else { t.text_dim };
+    ui.fill(Rect::new(0.0, h - 1.0, w, 1.0), 0.0, t.separator);
+    let fg = if key.active { t.text } else { t.text_faint };
 
     let buttons = wm::button_rects(key.width);
-    draw_icon(
-        ui,
-        img,
+    let ix = space::M;
+    if key.active {
+        draw_icon(
+            ui,
+            img,
+            &key.title,
+            Rect::new(ix, (h - 18.0) / 2.0, 18.0, 18.0),
+        );
+    } else {
+        // Inactive windows: a dimmed icon.
+        draw_icon(
+            ui,
+            img,
+            &key.title,
+            Rect::new(ix, (h - 18.0) / 2.0, 18.0, 18.0),
+        );
+        ui.fill(
+            Rect::new(ix - 1.0, (h - 20.0) / 2.0, 20.0, 20.0),
+            radius::S,
+            bg.with_alpha(110),
+        );
+    }
+    let text_room = buttons[2].1.loc.x as f32 - (ix + 26.0) - space::S;
+    ui.text_in(
         &key.title,
-        Rect::new(12.0, (h - 18.0) / 2.0, 18.0, 18.0),
+        Rect::new(ix + 26.0, 0.0, text_room, h),
+        text::SMALL,
+        FontWeight::Medium,
+        fg,
+        false,
     );
-    let text_room = buttons[2].1.loc.x as f32 - 50.0;
-    let title = fit(ui, &key.title, text_room, 14.0, FontWeight::Medium);
-    let (_, th) = ui.measure(&title, 14.0, FontWeight::Medium);
-    ui.draw_text(&title, 38.0, (h - th) / 2.0, 14.0, FontWeight::Medium, fg);
 
     for (part, r) in buttons {
         let r = Rect::new(
@@ -705,164 +1196,700 @@ fn draw_titlebar(ui: &mut Ui, key: &TitlebarKey, img: Option<&Arc<Image>>) {
             r.size.h as f32,
         );
         let hovered = key.hover == Some(part);
+        let circle = r.center(24.0, 24.0);
         if hovered {
             ui.fill(
-                r,
-                6.0,
+                circle,
+                12.0,
                 if part == Part::Close {
                     t.danger
                 } else {
-                    t.surface_hover
+                    t.surface_active.mix(t.text, 0.06)
                 },
             );
         }
-        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         let c = if hovered && part == Part::Close {
-            t.on_accent
+            Color::hex(0xffffff)
+        } else if hovered {
+            t.text
         } else {
-            fg
+            fg.mix(t.text_dim, 0.3)
         };
-        let s = 5.0;
-        match part {
-            Part::Close => {
-                canvas::stroke_polyline(ui.pix, &[(cx - s, cy - s), (cx + s, cy + s)], 1.6, c);
-                canvas::stroke_polyline(ui.pix, &[(cx - s, cy + s), (cx + s, cy - s)], 1.6, c);
-            }
-            Part::Maximize if key.maximized => {
-                canvas::stroke_rect(
-                    ui.pix,
-                    Rect::new(cx - s + 2.0, cy - s, 2.0 * s - 2.0, 2.0 * s - 2.0),
-                    1.5,
-                    1.4,
-                    c,
-                );
-                canvas::stroke_rect(
-                    ui.pix,
-                    Rect::new(cx - s, cy - s + 2.5, 2.0 * s - 2.0, 2.0 * s - 2.0),
-                    1.5,
-                    1.4,
-                    c,
-                );
-            }
-            Part::Maximize => {
-                canvas::stroke_rect(
-                    ui.pix,
-                    Rect::new(cx - s, cy - s, 2.0 * s, 2.0 * s),
-                    2.0,
-                    1.4,
-                    c,
-                );
-            }
-            Part::Minimize => {
-                canvas::stroke_polyline(ui.pix, &[(cx - s, cy + 1.0), (cx + s, cy + 1.0)], 1.6, c);
-            }
-            _ => {}
-        }
+        let g = match part {
+            Part::Close => Glyph::Close,
+            Part::Maximize if key.maximized => Glyph::Restore,
+            Part::Maximize => Glyph::Maximize,
+            _ => Glyph::Minimize,
+        };
+        ui.glyph(g, circle.center(14.0, 14.0), c);
     }
 }
 
-fn power_icon(ui: &mut Ui, cx: f32, cy: f32, color: Color) {
-    let r = 8.0;
-    // An open circle with the gap at the top (y grows downwards), and a stem.
-    let pts: Vec<(f32, f32)> = (0..=40)
-        .map(|i| {
-            let a = (-55.0f32 + i as f32 * 290.0 / 40.0).to_radians();
-            (cx + r * a.cos(), cy + r * a.sin())
-        })
-        .collect();
-    canvas::stroke_polyline(ui.pix, &pts, 1.8, color);
-    canvas::stroke_polyline(ui.pix, &[(cx, cy - r - 2.0), (cx, cy - 1.0)], 1.8, color);
-}
+/// Corner radius of decorated windows (their titlebar's top corners).
+pub const WINDOW_RADIUS: f32 = radius::L;
 
 /// `text` shortened with an ellipsis to fit `max` pixels.
 fn fit(ui: &mut Ui, text: &str, max: f32, size: f32, weight: FontWeight) -> String {
-    if ui.measure(text, size, weight).0 <= max {
-        return text.to_string();
-    }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let s: String = chars.iter().collect::<String>() + "…";
-        if ui.measure(&s, size, weight).0 <= max {
-            return s;
-        }
-    }
-    String::new()
+    ui.fit(text, max, size, weight)
 }
 
-/// The default wallpaper: warm dark gradient, a rust-orange glow and a
-/// faint Ferrite mark.
-fn wallpaper(w: i32, h: i32) -> MemoryRenderBuffer {
-    use tiny_skia::{
-        Color as SColor, GradientStop, LinearGradient, Paint, Pixmap, Point as SPoint,
-        RadialGradient, Rect as SRect, SpreadMode, Transform as STransform,
-    };
-    let mut pix = Pixmap::new(w.max(1) as u32, h.max(1) as u32).expect("wallpaper size");
-    let (fw, fh) = (w as f32, h as f32);
-    let full = SRect::from_xywh(0.0, 0.0, fw, fh).unwrap();
-    let rgba = |c: u32, a: f32| {
-        SColor::from_rgba8((c >> 16) as u8, (c >> 8) as u8, c as u8, (a * 255.0) as u8)
-    };
-    let mut paint = Paint {
-        anti_alias: true,
-        ..Paint::default()
-    };
-    paint.shader = LinearGradient::new(
-        SPoint::from_xy(0.0, 0.0),
-        SPoint::from_xy(fw * 0.3, fh),
-        vec![
-            GradientStop::new(0.0, rgba(0x1d1714, 1.0)),
-            GradientStop::new(1.0, rgba(0x0f0c0a, 1.0)),
-        ],
-        SpreadMode::Pad,
-        STransform::identity(),
-    )
-    .unwrap();
-    pix.fill_rect(full, &paint, STransform::identity(), None);
-    for (x, y, r, c, a) in [
-        (0.82, 1.05, 0.75, 0xd9631e, 0.30),
-        (0.10, -0.10, 0.55, 0x8a3a12, 0.18),
-    ] {
-        if let Some(shader) = RadialGradient::new(
-            SPoint::from_xy(fw * x, fh * y),
-            0.0,
-            SPoint::from_xy(fw * x, fh * y),
-            fw * r,
-            vec![
-                GradientStop::new(0.0, rgba(c, a)),
-                GradientStop::new(1.0, rgba(c, 0.0)),
-            ],
-            SpreadMode::Pad,
-            STransform::identity(),
-        ) {
-            paint.shader = shader;
-            pix.fill_rect(full, &paint, STransform::identity(), None);
+/// A wallpaper: a built-in one by name, or a PNG file, scaled to cover.
+fn wallpaper(w: i32, h: i32, name: &str) -> MemoryRenderBuffer {
+    let pix = wallpaper_pixmap(w, h, name);
+    buffer_from(pix.data(), w, h)
+}
+
+fn wallpaper_pixmap(w: i32, h: i32, name: &str) -> tiny_skia::Pixmap {
+    let (w, h) = (w.max(1) as u32, h.max(1) as u32);
+    if name.contains('/')
+        && let Some(pix) = ferrite_ui::wallpaper::render_file(w, h, name)
+    {
+        return pix;
+    }
+    let (top, bottom, glow) = ferrite_config::WALLPAPERS
+        .iter()
+        .find(|(n, ..)| n.eq_ignore_ascii_case(name))
+        .map(|(_, t, b, g)| (*t, *b, *g))
+        .unwrap_or((0x1d1714, 0x0f0c0a, 0xd9631e));
+    ferrite_ui::wallpaper::render(w, h, top, bottom, glow)
+}
+
+/// The lock screen's backdrop: the wallpaper, heavily blurred and darkened.
+fn lock_backdrop(w: i32, h: i32, name: &str) -> Image {
+    let small = wallpaper_pixmap((w / 24).max(4), (h / 24).max(4), name);
+    ferrite_ui::wallpaper::backdrop(&small, w.max(1) as u32, h.max(1) as u32)
+}
+
+// ---------- shadows ----------
+
+/// A soft shadow cut into nine pieces, so one small texture can sit under a
+/// rectangle of any size.
+pub struct ShadowTex {
+    pub buffer: MemoryRenderBuffer,
+    /// How far the shadow reaches past the rectangle.
+    pub pad: i32,
+    /// The rectangle's corner radius (the size of the corner pieces past `pad`).
+    pub corner: i32,
+}
+
+impl ShadowTex {
+    pub fn new(rad: f32, s: ferrite_ui::Shadow) -> Self {
+        let pad = (s.blur * 0.6 + s.y.abs()).ceil() as i32 + 2;
+        let corner = rad.ceil() as i32 + 2;
+        let side = 2 * (pad + corner) + 1;
+        let mut pix = tiny_skia::Pixmap::new(side as u32, side as u32).expect("shadow size");
+        let obj = Rect::new(
+            pad as f32,
+            pad as f32,
+            (2 * corner + 1) as f32,
+            (2 * corner + 1) as f32,
+        );
+        canvas::shadow(&mut pix.as_mut(), obj, rad, s);
+        // Cut the shape itself out, so transparent corners above stay clear.
+        if let Some(path) = canvas::rounded_rect(obj, rad) {
+            let paint = tiny_skia::Paint {
+                blend_mode: tiny_skia::BlendMode::Clear,
+                anti_alias: true,
+                ..Default::default()
+            };
+            pix.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+        // A hairline just outside the edge: on dark wallpapers it, more than
+        // the shadow, shows where a window ends.
+        canvas::stroke_rect(
+            &mut pix.as_mut(),
+            Rect::new(obj.x - 1.0, obj.y - 1.0, obj.w + 2.0, obj.h + 2.0),
+            rad + 1.0,
+            1.0,
+            Color::hex(0xffffff).with_alpha(20),
+        );
+        Self {
+            buffer: buffer_from(pix.data(), side, side),
+            pad,
+            corner,
         }
     }
-    // The Ferrite mark, drawn opaque on its own layer and blended in faintly.
-    let size = fh.min(fw) * 0.28;
-    let side = (size * 1.4).ceil() as u32;
-    if let Some(mut mark) = Pixmap::new(side, side) {
-        let c = side as f32 / 2.0;
-        canvas::draw_logo(
-            &mut mark.as_mut(),
-            c,
-            c,
-            size,
-            Color::hex(0xd9631e),
-            Color::hex(0x15110e),
-        );
-        pix.draw_pixmap(
-            (fw / 2.0 - c) as i32,
-            (fh * 0.46 - c) as i32,
-            mark.as_ref(),
-            &tiny_skia::PixmapPaint {
-                opacity: 0.08,
-                ..Default::default()
-            },
-            STransform::identity(),
-            None,
+
+    /// The eight pieces around `r` (the middle is left out: something opaque
+    /// covers it): (source rect in the texture, destination rect on screen).
+    pub fn pieces(
+        &self,
+        r: Rectangle<i32, Logical>,
+    ) -> Vec<(Rectangle<f64, Logical>, Rectangle<i32, Logical>)> {
+        let (p, c) = (self.pad, self.corner);
+        let e = p + c; // size of a corner piece
+        let (x, y, w, h) = (r.loc.x, r.loc.y, r.size.w, r.size.h);
+        let mid_w = (w - 2 * c).max(0);
+        let mid_h = (h - 2 * c).max(0);
+        let src = |sx: i32, sy: i32, sw: i32, sh: i32| {
+            Rectangle::<f64, Logical>::new(
+                (sx as f64, sy as f64).into(),
+                (sw as f64, sh as f64).into(),
+            )
+        };
+        let dst = |dx: i32, dy: i32, dw: i32, dh: i32| {
+            Rectangle::<i32, Logical>::new((dx, dy).into(), (dw, dh).into())
+        };
+        let mut v = vec![
+            (src(0, 0, e, e), dst(x - p, y - p, e, e)),
+            (src(e + 1, 0, e, e), dst(x + w - c, y - p, e, e)),
+            (src(0, e + 1, e, e), dst(x - p, y + h - c, e, e)),
+            (src(e + 1, e + 1, e, e), dst(x + w - c, y + h - c, e, e)),
+        ];
+        if mid_w > 0 {
+            v.push((src(e, 0, 1, e), dst(x + c, y - p, mid_w, e)));
+            v.push((src(e, e + 1, 1, e), dst(x + c, y + h - c, mid_w, e)));
+        }
+        if mid_h > 0 {
+            v.push((src(0, e, e, 1), dst(x - p, y + c, e, mid_h)));
+            v.push((src(e + 1, e, e, 1), dst(x + w - c, y + c, e, mid_h)));
+        }
+        v
+    }
+}
+
+fn toast_height(note: &Note) -> i32 {
+    let actions = note.actions.iter().any(|(k, _)| k != "default");
+    if actions { 128 } else { 84 }
+}
+
+fn draw_toast(
+    ui: &mut Ui,
+    clicks: &Clicks,
+    note: &Note,
+    img: Option<&Arc<Image>>,
+    actions: &mut Vec<Action>,
+) {
+    let t = ui.theme.clone();
+    popup_background(
+        ui,
+        radius::L,
+        if note.critical {
+            t.danger.mix(t.border, 0.3)
+        } else {
+            t.border.mix(t.text, 0.06)
+        },
+    );
+    let full = Rect::new(0.0, 0.0, ui.width(), ui.area.h);
+    let pad = space::L;
+    draw_icon(ui, img, &note.app, Rect::new(pad, pad, 36.0, 36.0));
+    let x = pad + 36.0 + space::M;
+    let text_w = full.w - x - 40.0;
+    ui.text_in(
+        &note.summary,
+        Rect::new(x, pad - 2.0, text_w, 20.0),
+        text::BODY,
+        FontWeight::Semibold,
+        t.text,
+        false,
+    );
+    let body: String = note.body.chars().take(160).collect();
+    let mut y = pad + 20.0;
+    // Up to two lines of body text.
+    let mut rest = body.as_str();
+    for i in 0..2 {
+        if rest.is_empty() {
+            break;
+        }
+        let line = if i == 1 {
+            fit(ui, rest, text_w + 24.0, text::SMALL, FontWeight::Regular)
+        } else {
+            take_line(ui, rest, text_w + 24.0)
+        };
+        ui.draw_text(&line, x, y, text::SMALL, FontWeight::Regular, t.text_dim);
+        rest = rest[line.len().min(rest.len())..].trim_start();
+        y += 18.0;
+    }
+    // Close button, shown on hover.
+    let close = Rect::new(full.w - 34.0, 10.0, 24.0, 24.0);
+    let hover_any = clicks.hovered(full);
+    let hover_close = clicks.hovered(close);
+    if hover_close {
+        ui.fill(close, 12.0, t.surface_active);
+    }
+    if hover_any {
+        ui.glyph(
+            Glyph::Close,
+            close.center(12.0, 12.0),
+            if hover_close { t.text } else { t.text_dim },
         );
     }
-    buffer_from(pix.data(), w, h)
+    if clicks.clicked(close) {
+        actions.push(Action::NoteGone(note.id, Closed::Dismissed));
+        return;
+    }
+    // Action buttons
+    let buttons: Vec<&(String, String)> = note
+        .actions
+        .iter()
+        .filter(|(k, _)| k != "default")
+        .take(3)
+        .collect();
+    let mut on_button = false;
+    if !buttons.is_empty() {
+        let n = buttons.len() as f32;
+        let bw = (full.w - 2.0 * pad - (n - 1.0) * space::S) / n;
+        for (i, (key, label)) in buttons.iter().enumerate() {
+            let r = Rect::new(
+                pad + i as f32 * (bw + space::S),
+                full.h - pad - size::CONTROL_S - 2.0,
+                bw,
+                size::CONTROL_S + 2.0,
+            );
+            on_button |= clicks.hovered(r);
+            if ui.button_at(label, r, ButtonKind::Secondary, true) {
+                actions.push(Action::NoteInvoked(note.id, key.clone()));
+                actions.push(Action::NoteGone(note.id, Closed::Dismissed));
+                return;
+            }
+        }
+    }
+    if !on_button && !hover_close && clicks.clicked(full) {
+        if note.actions.iter().any(|(k, _)| k == "default") {
+            actions.push(Action::NoteInvoked(note.id, "default".into()));
+        }
+        actions.push(Action::NoteGone(note.id, Closed::Dismissed));
+    }
+}
+
+/// The longest start of `text` (at a word boundary) that fits in `max` pixels.
+fn take_line(ui: &mut Ui, text: &str, max: f32) -> String {
+    let size = text::SMALL;
+    if ui.measure(text, size, FontWeight::Regular).0 <= max {
+        return text.to_string();
+    }
+    let mut best = String::new();
+    for (i, c) in text.char_indices() {
+        if c == ' ' {
+            let cand = &text[..i];
+            if ui.measure(cand, size, FontWeight::Regular).0 > max {
+                break;
+            }
+            best = cand.to_string();
+        }
+    }
+    if best.is_empty() {
+        fit(ui, text, max, size, FontWeight::Regular)
+    } else {
+        best
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_lock(
+    ui: &mut Ui,
+    backdrop: Option<&Image>,
+    clock: &str,
+    date: &str,
+    name: &str,
+    password: &mut String,
+    error: &Option<String>,
+    busy: bool,
+    submit: &mut bool,
+) {
+    let t = ui.theme.clone();
+    let w = ui.width();
+    let h = ui.area.h;
+    if let Some(img) = backdrop {
+        ui.image(img, Rect::new(0.0, 0.0, w, h));
+    }
+    let (cw, ch) = ui.measure(clock, text::DISPLAY, FontWeight::Light);
+    let top = (h * 0.14).max(30.0);
+    ui.draw_text(
+        clock,
+        (w - cw) / 2.0,
+        top,
+        text::DISPLAY,
+        FontWeight::Light,
+        t.text,
+    );
+    let (dw, _) = ui.measure(date, text::TITLE3, FontWeight::Regular);
+    ui.draw_text(
+        date,
+        (w - dw) / 2.0,
+        top + ch + space::XS,
+        text::TITLE3,
+        FontWeight::Regular,
+        t.text.mix(t.text_dim, 0.5),
+    );
+
+    let col_w = 300.0;
+    let col = Rect::new(
+        (w - col_w) / 2.0,
+        (h * 0.52).max(top + ch + 80.0),
+        col_w,
+        240.0,
+    );
+    ui.avatar(name, col.x + col.w / 2.0, col.y + 36.0, 36.0);
+    let (nw, _) = ui.measure(name, text::TITLE3, FontWeight::Semibold);
+    ui.draw_text(
+        name,
+        col.x + (col.w - nw) / 2.0,
+        col.y + 84.0,
+        text::TITLE3,
+        FontWeight::Semibold,
+        t.text,
+    );
+    let field = Rect::new(col.x, col.y + 124.0, col.w, 42.0);
+    if ui.password_entry("Password", field, password, busy) {
+        *submit = true;
+    }
+    if let Some(e) = error {
+        let (ew, _) = ui.measure(e, text::SMALL, FontWeight::Medium);
+        ui.draw_text(
+            e,
+            col.x + (col.w - ew) / 2.0,
+            field.bottom() + space::M,
+            text::SMALL,
+            FontWeight::Medium,
+            t.danger.mix(t.text, 0.35),
+        );
+    }
+    let hint = "Locked";
+    let (hw, _) = ui.measure(hint, text::SMALL, FontWeight::Medium);
+    let total = hw + 22.0;
+    let hx = (w - total) / 2.0;
+    ui.glyph(Glyph::Lock, Rect::new(hx, h - 44.0, 14.0, 14.0), t.text_dim);
+    ui.draw_text(
+        hint,
+        hx + 22.0,
+        h - 44.0,
+        text::SMALL,
+        FontWeight::Medium,
+        t.text_dim,
+    );
+}
+
+// ---------- screenshots ----------
+
+/// Draw with `f` into a fresh `w`x`h` pixmap.
+fn piece(
+    text: &mut TextEngine,
+    theme: &Theme,
+    w: i32,
+    h: i32,
+    input: &Input,
+    f: impl FnOnce(&mut Ui, &mut Clicks),
+) -> tiny_skia::Pixmap {
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut mem = UiMemory::default();
+    let mut clicks = Clicks {
+        press: None,
+        pointer: input.pointer,
+        released: false,
+    };
+    paint(
+        &mut pixels,
+        w as u32,
+        h as u32,
+        text,
+        input,
+        &mut mem,
+        theme,
+        Color::TRANSPARENT,
+        |ui| f(ui, &mut clicks),
+    );
+    tiny_skia::Pixmap::from_vec(
+        pixels,
+        tiny_skia::IntSize::from_wh(w as u32, h as u32).unwrap(),
+    )
+    .unwrap()
+}
+
+fn blit(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, x: f32, y: f32) {
+    dst.draw_pixmap(
+        x as i32,
+        y as i32,
+        src.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+/// Render a made-up desktop (windows, panel, launcher, a notification), the
+/// power menu and the lock screen to PNGs in `dir`.
+pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let cfg = ferrite_config::Config::default();
+    let mut shell = Shell::new(&cfg);
+    if shell.apps.len() < 6 {
+        shell.apps = vec![
+            AppEntry::demo("Alacritty", "A fast, cross-platform terminal", "Alacritty"),
+            AppEntry::demo("Files", "Browse your files", "system-file-manager"),
+            AppEntry::demo("Firefox", "Browse the web", "firefox"),
+            AppEntry::demo("Krita", "Digital painting", "krita"),
+            AppEntry::demo(
+                "Settings",
+                "Appearance, displays, network and more",
+                "ferrite-settings",
+            ),
+            AppEntry::demo("Text Editor", "Edit plain text files", "text-editor"),
+            AppEntry::demo("xclock", "", ""),
+        ];
+    }
+    shell.clock = "14:32".into();
+    let (w, h) = (1280, 800);
+    let theme = shell.theme.clone();
+    let save = |pix: &tiny_skia::Pixmap, name: &str| {
+        pix.save_png(dir.join(name)).map_err(|e| e.to_string())
+    };
+    let none = Input::default();
+
+    let mut desk = wallpaper_pixmap(w, h, &cfg.appearance.wallpaper);
+    // Two windows: an inactive one behind, an active one in front.
+    for (x, y, ww, wh, title, app, active) in [
+        (90.0, 70.0, 620.0, 400.0, "xclock", "xclock", false),
+        (330.0, 150.0, 720.0, 470.0, "Alacritty", "Alacritty", true),
+    ] {
+        let r = Rect::new(x, y, ww, wh);
+        canvas::shadow(
+            &mut desk.as_mut(),
+            r,
+            WINDOW_RADIUS,
+            if active {
+                elevation::HIGH
+            } else {
+                elevation::MID
+            },
+        );
+        canvas::stroke_rect(
+            &mut desk.as_mut(),
+            Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0),
+            WINDOW_RADIUS + 1.0,
+            1.0,
+            Color::hex(0xffffff).with_alpha(20),
+        );
+        let key = TitlebarKey {
+            title: title.into(),
+            app_id: app.into(),
+            width: ww as i32,
+            active,
+            maximized: false,
+            hover: if active { Some(Part::Close) } else { None },
+        };
+        let img = icon(
+            &mut shell.icons,
+            &apps::icon_for_app_id(&shell.apps, app),
+            18,
+        );
+        let tb = piece(
+            &mut shell.text,
+            &theme,
+            ww as i32,
+            TITLEBAR,
+            &none,
+            |ui, _| draw_titlebar(ui, &key, img.as_ref()),
+        );
+        blit(&mut desk, &tb, x, y);
+        let body = piece(
+            &mut shell.text,
+            &theme,
+            ww as i32,
+            (wh - TITLEBAR as f32) as i32,
+            &none,
+            |ui, _| {
+                ui.fill(Rect::new(0.0, 0.0, ww, wh), 0.0, Color::hex(0x161312));
+                let lines = [
+                    "[ferrite@ferrite ~]$ sudo dnf install krita",
+                    "Installed: krita (ready to use now).",
+                    "[ferrite@ferrite ~]$ █",
+                ];
+                for (i, l) in lines.iter().enumerate() {
+                    ui.draw_text(
+                        l,
+                        14.0,
+                        12.0 + i as f32 * 22.0,
+                        14.0,
+                        FontWeight::Regular,
+                        ui.theme.text,
+                    );
+                }
+            },
+        );
+        blit(&mut desk, &body, x, y + TITLEBAR as f32);
+    }
+    // Panel
+    let tasks = vec![
+        Task {
+            title: "xclock".into(),
+            app_id: "xclock".into(),
+            active: false,
+            minimized: false,
+        },
+        Task {
+            title: "Alacritty".into(),
+            app_id: "Alacritty".into(),
+            active: true,
+            minimized: false,
+        },
+        Task {
+            title: "Settings".into(),
+            app_id: "ferrite-settings".into(),
+            active: false,
+            minimized: true,
+        },
+    ];
+    let task_icons: Vec<_> = tasks
+        .iter()
+        .map(|t| {
+            icon(
+                &mut shell.icons,
+                &apps::icon_for_app_id(&shell.apps, &t.app_id),
+                20,
+            )
+        })
+        .collect();
+    let clock = shell.clock.clone();
+    let mut panel = piece(&mut shell.text, &theme, w, PANEL_HEIGHT, &none, |ui, c| {
+        ui.fill(
+            Rect::new(0.0, 0.0, w as f32, PANEL_HEIGHT as f32),
+            0.0,
+            ui.theme.chrome,
+        );
+        draw_panel(
+            ui,
+            c,
+            &tasks,
+            &task_icons,
+            &clock,
+            Some(Menu::Launcher),
+            &mut Vec::new(),
+            &mut None,
+        )
+    });
+    blit(&mut desk, &panel, 0.0, (h - PANEL_HEIGHT) as f32);
+    // Notification, with the pointer on it.
+    let note = Note {
+        id: 1,
+        app: "Updates".into(),
+        icon: "ferrite-settings".into(),
+        summary: "Updates are ready".into(),
+        body: "Ferrite 0.2 has been downloaded. Restart to start using it.".into(),
+        actions: vec![
+            ("restart".into(), "Restart now".into()),
+            ("later".into(), "Later".into()),
+        ],
+        timeout: None,
+        critical: false,
+    };
+    let th = toast_height(&note);
+    let tx = (w - TOAST_WIDTH - MARGIN - 4) as f32;
+    let ty = (MARGIN + 4) as f32;
+    canvas::shadow(
+        &mut desk.as_mut(),
+        Rect::new(tx, ty, TOAST_WIDTH as f32, th as f32),
+        radius::L,
+        elevation::MID,
+    );
+    let hover = Input {
+        pointer: Some((200.0, 30.0)),
+        ..Input::default()
+    };
+    let nimg = icon(&mut shell.icons, "ferrite-settings", 72);
+    let toast = piece(&mut shell.text, &theme, TOAST_WIDTH, th, &hover, |ui, c| {
+        draw_toast(ui, c, &note, nimg.as_ref(), &mut Vec::new())
+    });
+    blit(&mut desk, &toast, tx, ty);
+    save(&desk, "desktop.png")?;
+
+    // Launcher open, the second app hovered.
+    let (lw, lh) = LAUNCHER_SIZE;
+    let lx = (MARGIN - 2) as f32;
+    let ly = (h - PANEL_HEIGHT - MARGIN - lh) as f32;
+    let mut with_launcher = desk.clone();
+    canvas::shadow(
+        &mut with_launcher.as_mut(),
+        Rect::new(lx, ly, lw as f32, lh as f32),
+        radius::XL,
+        elevation::HIGH,
+    );
+    let hover = Input {
+        pointer: Some((200.0, 190.0)),
+        ..Input::default()
+    };
+    let mut query = String::new();
+    let mut selected = 0;
+    let Shell {
+        apps, icons, text, ..
+    } = &mut shell;
+    let launcher = piece(text, &theme, lw, lh, &hover, |ui, c| {
+        draw_launcher(
+            ui,
+            c,
+            apps,
+            icons,
+            &mut query,
+            &mut selected,
+            &mut Vec::new(),
+            &mut None,
+        )
+    });
+    blit(&mut with_launcher, &launcher, lx, ly);
+    save(&with_launcher, "launcher.png")?;
+
+    // Power menu
+    let (pw, ph) = POWER_SIZE;
+    let px = (w - pw - MARGIN + 2) as f32;
+    let py = (h - PANEL_HEIGHT - MARGIN - ph) as f32;
+    let mut with_power = desk.clone();
+    panel = piece(&mut shell.text, &theme, w, PANEL_HEIGHT, &none, |ui, c| {
+        ui.fill(
+            Rect::new(0.0, 0.0, w as f32, PANEL_HEIGHT as f32),
+            0.0,
+            ui.theme.chrome,
+        );
+        draw_panel(
+            ui,
+            c,
+            &tasks,
+            &task_icons,
+            &clock,
+            Some(Menu::Power),
+            &mut Vec::new(),
+            &mut None,
+        )
+    });
+    blit(&mut with_power, &panel, 0.0, (h - PANEL_HEIGHT) as f32);
+    canvas::shadow(
+        &mut with_power.as_mut(),
+        Rect::new(px, py, pw as f32, ph as f32),
+        radius::L,
+        elevation::HIGH,
+    );
+    let hover = Input {
+        pointer: Some((100.0, 64.0)),
+        ..Input::default()
+    };
+    let power = piece(&mut shell.text, &theme, pw, ph, &hover, |ui, c| {
+        draw_power(ui, c, &mut Vec::new(), &mut None)
+    });
+    blit(&mut with_power, &power, px, py);
+    save(&with_power, "power.png")?;
+
+    // Lock screen, after a wrong password.
+    let backdrop = lock_backdrop(w, h, &cfg.appearance.wallpaper);
+    let mut pw_text = "secret".to_string();
+    let err = Some("That password isn't right. Try again.".to_string());
+    let lock = piece(&mut shell.text, &theme, w, h, &none, |ui, _| {
+        draw_lock(
+            ui,
+            Some(&backdrop),
+            "14:32",
+            "Sunday 13 December",
+            "Mateo",
+            &mut pw_text,
+            &err,
+            false,
+            &mut false,
+        )
+    });
+    save(&lock, "lock.png")?;
+    Ok(())
 }
