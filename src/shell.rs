@@ -2,13 +2,17 @@
 //! wallpaper, bottom panel (launcher button, task list, clock, power),
 //! the app launcher, the power menu and window titlebars.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
     utils::{Logical, Point, Rectangle, Transform},
 };
 
 use ferrite_ui::{
-    ButtonKind, Color, FontWeight, Input, Key, Rect, TextEngine, Theme, Ui, UiMemory, canvas, paint,
+    ButtonKind, Color, FontWeight, Image, Input, Key, Rect, TextEngine, Theme, Ui, UiMemory,
+    canvas, paint,
 };
 
 use crate::apps::{self, AppEntry};
@@ -39,6 +43,7 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Task {
     pub title: String,
+    pub app_id: String,
     pub active: bool,
     pub minimized: bool,
 }
@@ -175,6 +180,25 @@ pub struct Shell {
     selected: usize,
     tasks: Vec<Task>,
     minute: String,
+    icons: Icons,
+}
+
+/// Loaded icons by (name, pixel size); None = looked for, not found.
+type Icons = HashMap<(String, u32), Option<Arc<Image>>>;
+
+fn icon(cache: &mut Icons, name: &str, size: u32) -> Option<Arc<Image>> {
+    cache
+        .entry((name.to_string(), size))
+        .or_insert_with(|| ferrite_ui::icons::load(name, size).map(Arc::new))
+        .clone()
+}
+
+/// Draw `img`, or a lettered tile for `name` when there is no icon.
+fn draw_icon(ui: &mut Ui, img: Option<&Arc<Image>>, name: &str, r: Rect) {
+    match img {
+        Some(img) => ui.image(img, r),
+        None => ui.letter_tile(name, r),
+    }
 }
 
 impl Shell {
@@ -185,11 +209,12 @@ impl Shell {
             panel: Region::new(Rectangle::default()),
             menu: None,
             wallpaper: None,
-            apps: Vec::new(),
+            apps: apps::load(),
             query: String::new(),
             selected: 0,
             tasks: Vec::new(),
             minute: String::new(),
+            icons: HashMap::new(),
         }
     }
 
@@ -309,8 +334,13 @@ impl Shell {
             query,
             selected,
             tasks,
+            icons,
             ..
         } = self;
+        let task_icons: Vec<Option<Arc<Image>>> = tasks
+            .iter()
+            .map(|t| icon(icons, &apps::icon_for_app_id(apps, &t.app_id), 20))
+            .collect();
         let mut toggle = None;
         if let Some((kind, region)) = menu.as_mut()
             && region.dirty
@@ -318,9 +348,16 @@ impl Shell {
             let kind = *kind;
             let clear = theme.bg.with_alpha(0);
             region.draw(text, theme, clear, |ui, clicks| match kind {
-                Menu::Launcher => {
-                    draw_launcher(ui, apps, query, selected, &mut actions, &mut toggle)
-                }
+                Menu::Launcher => draw_launcher(
+                    ui,
+                    clicks,
+                    apps,
+                    icons,
+                    query,
+                    selected,
+                    &mut actions,
+                    &mut toggle,
+                ),
                 Menu::Power => draw_power(ui, clicks, &mut actions, &mut toggle),
             });
         }
@@ -328,7 +365,15 @@ impl Shell {
             let open = menu.as_ref().map(|(m, _)| *m);
             let clear = Color::hex(0x1a1411);
             panel.draw(text, theme, clear, |ui, clicks| {
-                draw_panel(ui, clicks, tasks, open, &mut actions, &mut toggle)
+                draw_panel(
+                    ui,
+                    clicks,
+                    tasks,
+                    &task_icons,
+                    open,
+                    &mut actions,
+                    &mut toggle,
+                )
             });
         }
         if let Some(t) = toggle {
@@ -355,6 +400,8 @@ impl Shell {
         let t = self.theme.clone();
         let input = Input::default();
         let mut mem = UiMemory::default();
+        let name = apps::icon_for_app_id(&self.apps, &key.app_id);
+        let img = icon(&mut self.icons, &name, 18);
         paint(
             &mut pixels,
             w as u32,
@@ -364,7 +411,7 @@ impl Shell {
             &mut mem,
             &t,
             Color::hex(0).with_alpha(0),
-            |ui| draw_titlebar(ui, &key),
+            |ui| draw_titlebar(ui, &key, img.as_ref()),
         );
         buffer_from(&pixels, w, h)
     }
@@ -372,10 +419,12 @@ impl Shell {
 
 // ---------- drawing ----------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_panel(
     ui: &mut Ui,
     clicks: &Clicks,
     tasks: &[Task],
+    task_icons: &[Option<Arc<Image>>],
     open: Option<Menu>,
     actions: &mut Vec<Action>,
     toggle: &mut Option<Option<Menu>>,
@@ -473,10 +522,16 @@ fn draw_panel(
                 );
             }
             let color = if task.minimized { t.text_dim } else { t.text };
-            let label = fit(ui, &task.title, r.w - 24.0, 14.0, FontWeight::Regular);
+            draw_icon(
+                ui,
+                task_icons.get(i).and_then(Option::as_ref),
+                &task.title,
+                Rect::new(r.x + 10.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0),
+            );
+            let label = fit(ui, &task.title, r.w - 48.0, 14.0, FontWeight::Regular);
             ui.draw_text(
                 &label,
-                r.x + 12.0,
+                r.x + 38.0,
                 r.y + 9.0,
                 14.0,
                 FontWeight::Regular,
@@ -490,9 +545,12 @@ fn draw_panel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_launcher(
     ui: &mut Ui,
+    clicks: &Clicks,
     apps: &[AppEntry],
+    icons: &mut Icons,
     query: &mut String,
     selected: &mut usize,
     actions: &mut Vec<Action>,
@@ -534,20 +592,44 @@ fn draw_launcher(
             ui.dim("No apps match.");
             return;
         }
-        let rows = (((inner.bottom() - ui.cursor) / 72.0).floor() as usize).max(1);
+        const ROW: f32 = 60.0;
+        let rows = (((inner.bottom() - ui.cursor) / (ROW + 4.0)).floor() as usize).max(1);
         let first = selected.saturating_sub(rows - 1);
         for (i, app) in matches.iter().enumerate().skip(first).take(rows) {
-            let detail = if app.comment.is_empty() {
-                app.id.as_str()
-            } else {
-                app.comment.as_str()
-            };
-            if ui.list_row(
-                &format!("app:{}", app.id),
+            let r = ui.allocate(ROW);
+            ui.space(4.0);
+            let hovered = clicks.hovered(r);
+            if i == *selected {
+                ui.fill(r, 10.0, t.accent.mix(t.surface, 0.8));
+            } else if hovered {
+                ui.fill(r, 10.0, t.surface_hover);
+            }
+            let img = icon(icons, &app.icon, 40);
+            draw_icon(
+                ui,
+                img.as_ref(),
                 &app.name,
-                detail,
-                i == *selected,
-            ) {
+                Rect::new(r.x + 10.0, r.y + 10.0, 40.0, 40.0),
+            );
+            let name = fit(ui, &app.name, r.w - 76.0, t.body, FontWeight::Medium);
+            ui.draw_text(
+                &name,
+                r.x + 64.0,
+                r.y + 10.0,
+                t.body,
+                FontWeight::Medium,
+                t.text,
+            );
+            let detail = fit(ui, &app.comment, r.w - 76.0, t.small, FontWeight::Regular);
+            ui.draw_text(
+                &detail,
+                r.x + 64.0,
+                r.y + 33.0,
+                t.small,
+                FontWeight::Regular,
+                t.text_dim,
+            );
+            if clicks.clicked(r) {
                 actions.push(Action::Launch(app.command()));
             }
         }
@@ -586,7 +668,7 @@ fn draw_power(
     }
 }
 
-fn draw_titlebar(ui: &mut Ui, key: &TitlebarKey) {
+fn draw_titlebar(ui: &mut Ui, key: &TitlebarKey, img: Option<&Arc<Image>>) {
     let t = ui.theme.clone();
     let w = key.width as f32;
     let h = TITLEBAR as f32;
@@ -604,10 +686,16 @@ fn draw_titlebar(ui: &mut Ui, key: &TitlebarKey) {
     let fg = if key.active { t.text } else { t.text_dim };
 
     let buttons = wm::button_rects(key.width);
-    let text_room = buttons[2].1.loc.x as f32 - 24.0;
+    draw_icon(
+        ui,
+        img,
+        &key.title,
+        Rect::new(12.0, (h - 18.0) / 2.0, 18.0, 18.0),
+    );
+    let text_room = buttons[2].1.loc.x as f32 - 50.0;
     let title = fit(ui, &key.title, text_room, 14.0, FontWeight::Medium);
     let (_, th) = ui.measure(&title, 14.0, FontWeight::Medium);
-    ui.draw_text(&title, 14.0, (h - th) / 2.0, 14.0, FontWeight::Medium, fg);
+    ui.draw_text(&title, 38.0, (h - th) / 2.0, 14.0, FontWeight::Medium, fg);
 
     for (part, r) in buttons {
         let r = Rect::new(

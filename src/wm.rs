@@ -97,6 +97,7 @@ pub struct WinState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TitlebarKey {
     pub title: String,
+    pub app_id: String,
     pub width: i32,
     pub active: bool,
     pub maximized: bool,
@@ -122,6 +123,22 @@ pub fn title(w: &Window) -> String {
         data.title.clone().or_else(|| data.app_id.clone())
     })
     .unwrap_or_else(|| "Window".into())
+}
+
+pub fn app_id(w: &Window) -> String {
+    let Some(t) = w.toplevel() else {
+        return String::new();
+    };
+    with_states(t.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()?
+            .lock()
+            .ok()?
+            .app_id
+            .clone()
+    })
+    .unwrap_or_default()
 }
 
 pub fn is_maximized(w: &Window) -> bool {

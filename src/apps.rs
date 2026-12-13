@@ -9,6 +9,10 @@ pub struct AppEntry {
     pub id: String,
     pub name: String,
     pub comment: String,
+    /// `Icon=`: a theme icon name or a path.
+    pub icon: String,
+    /// `StartupWMClass=`: matches the window's app_id.
+    pub wm_class: String,
     exec: String,
     terminal: bool,
 }
@@ -18,7 +22,13 @@ impl AppEntry {
     pub fn command(&self) -> String {
         let exec = strip_field_codes(&self.exec);
         if self.terminal {
-            format!("{} -e {exec}", crate::TERMINAL)
+            // Own app_id and title, so the window gets this app's icon and name.
+            format!(
+                "{} --class {} -T '{}' -e {exec}",
+                crate::TERMINAL,
+                self.id,
+                self.name.replace('\'', "")
+            )
         } else {
             exec
         }
@@ -108,9 +118,31 @@ pub fn parse(id: &str, text: &str) -> Option<AppEntry> {
             .or(kv.get("GenericName"))
             .unwrap_or(&"")
             .to_string(),
+        icon: kv.get("Icon").unwrap_or(&"").to_string(),
+        wm_class: kv.get("StartupWMClass").unwrap_or(&"").to_string(),
         exec: kv.get("Exec")?.to_string(),
         terminal: yes("Terminal"),
     })
+}
+
+/// The icon for a window with this Wayland app_id: from the app's .desktop
+/// file when one matches, else the app_id itself as an icon name.
+pub fn icon_for_app_id(apps: &[AppEntry], app_id: &str) -> String {
+    if app_id.is_empty() {
+        return String::new();
+    }
+    apps.iter()
+        .find(|a| {
+            a.id.eq_ignore_ascii_case(app_id)
+                || a.wm_class.eq_ignore_ascii_case(app_id)
+                || a.id
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(app_id))
+        })
+        .map(|a| a.icon.clone())
+        .filter(|i| !i.is_empty())
+        .unwrap_or_else(|| app_id.to_string())
 }
 
 /// Drop %f, %U, ... from an Exec line (we never pass files), keep %% as %.
@@ -141,7 +173,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a.name, "Foo");
-        assert_eq!(a.command(), format!("{} -e foo --new", crate::TERMINAL));
+        assert_eq!(
+            a.command(),
+            format!("{} --class x -T 'Foo' -e foo --new", crate::TERMINAL)
+        );
         assert!(
             parse(
                 "y",

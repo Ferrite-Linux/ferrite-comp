@@ -308,6 +308,7 @@ impl Ferrite {
                     let minimized = self.minimized.contains(w);
                     Task {
                         title: wm::title(w),
+                        app_id: wm::app_id(w),
                         active: focused.as_ref() == Some(w) && !minimized,
                         minimized,
                     }
@@ -451,6 +452,7 @@ impl Ferrite {
             };
             let key = TitlebarKey {
                 title: wm::title(&w),
+                app_id: wm::app_id(&w),
                 width: geo.size.w,
                 active: focused.as_ref() == Some(&w),
                 maximized: wm::is_maximized(&w),
