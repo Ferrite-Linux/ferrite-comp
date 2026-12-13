@@ -40,6 +40,12 @@ impl Ferrite {
         if let Some(shell) = self.shell.as_mut() {
             shell.set_config(&self.config);
         }
+        // The pointer follows the accent colour.
+        if old.accent() != self.config.accent()
+            && let Some(udev) = self.udev.as_mut()
+        {
+            udev.set_accent(self.config.accent());
+        }
         let i = self.config.input.clone();
         if (old.input.keyboard_layout != i.keyboard_layout
             || old.input.keyboard_variant != i.keyboard_variant)

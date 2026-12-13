@@ -70,7 +70,7 @@ pub struct Udev {
     render_node: Option<DrmNode>,
     renderer: GlesRenderer,
     pub heads: Vec<Head>,
-    cursor: MemoryRenderBuffer,
+    cursor: (MemoryRenderBuffer, Point<i32, Logical>),
 }
 
 /// One lit display.
@@ -257,7 +257,7 @@ pub fn run(
         render_node,
         renderer,
         heads: Vec::new(),
-        cursor: cursor_buffer(),
+        cursor: cursor_buffer(state.config.accent()),
     });
     state.configure_outputs();
     if state.udev.as_ref().is_some_and(|u| u.heads.is_empty()) {
@@ -647,7 +647,12 @@ impl Ferrite {
         if self.cursor_visible {
             let pos = self.seat.get_pointer().unwrap().current_location();
             if out_geo.to_f64().contains(pos) {
-                elements.extend(memory(renderer, cursor, pos.to_i32_round(), Kind::Cursor));
+                elements.extend(memory(
+                    renderer,
+                    &cursor.0,
+                    pos.to_i32_round() - cursor.1,
+                    Kind::Cursor,
+                ));
             }
         }
         let shell = self.shell.as_ref();
@@ -812,82 +817,27 @@ impl Ferrite {
     }
 }
 
-/// A 20x28 arrow cursor (white with a dark outline), ARGB8888.
-fn cursor_buffer() -> MemoryRenderBuffer {
-    const W: usize = 20;
-    const H: usize = 28;
-    // Arrow polygon in cursor pixels; the hotspot is at (0,0).
-    let poly: [(f32, f32); 7] = [
-        (1.0, 1.0),
-        (1.0, 22.0),
-        (6.5, 17.0),
-        (10.5, 26.0),
-        (14.0, 24.5),
-        (10.0, 16.0),
-        (17.0, 16.0),
-    ];
-    let inside = |x: f32, y: f32| {
-        let mut c = false;
-        let mut j = poly.len() - 1;
-        for i in 0..poly.len() {
-            let (xi, yi) = poly[i];
-            let (xj, yj) = poly[j];
-            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                c = !c;
-            }
-            j = i;
-        }
-        c
-    };
-    let mut px = vec![0u8; W * H * 4];
-    for y in 0..H {
-        for x in 0..W {
-            // 4x4 supersampling for smooth edges; outline = inside a 1.3px dilation.
-            let (mut fill, mut edge) = (0u32, 0u32);
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let fx = x as f32 + (sx as f32 + 0.5) / 4.0;
-                    let fy = y as f32 + (sy as f32 + 0.5) / 4.0;
-                    if inside(fx, fy) {
-                        fill += 1;
-                    } else if [
-                        (-1.3, 0.0),
-                        (1.3, 0.0),
-                        (0.0, -1.3),
-                        (0.0, 1.3),
-                        (-0.9, -0.9),
-                        (0.9, 0.9),
-                        (-0.9, 0.9),
-                        (0.9, -0.9),
-                    ]
-                    .iter()
-                    .any(|(dx, dy)| inside(fx + dx, fy + dy))
-                    {
-                        edge += 1;
-                    }
-                }
-            }
-            let a = (fill + edge) as f32 / 16.0;
-            let white = if fill + edge > 0 {
-                fill as f32 / (fill + edge) as f32
-            } else {
-                0.0
-            };
-            let v = (255.0 * white * a) as u8; // premultiplied
-            let i = (y * W + x) * 4;
-            // Little-endian ARGB8888 = B, G, R, A in memory.
-            px[i] = v;
-            px[i + 1] = v;
-            px[i + 2] = v;
-            px[i + 3] = (255.0 * a) as u8;
+impl Udev {
+    /// Redraw the pointer in a new accent colour.
+    pub fn set_accent(&mut self, accent: u32) {
+        self.cursor = cursor_buffer(accent);
+        for head in &mut self.heads {
+            head.dirty = true;
         }
     }
-    MemoryRenderBuffer::from_slice(
-        &px,
-        Fourcc::Argb8888,
-        (W as i32, H as i32),
+}
+
+/// The pointer in the accent colour (see ferrite_ui::cursor), with its hotspot.
+fn cursor_buffer(accent: u32) -> (MemoryRenderBuffer, Point<i32, Logical>) {
+    let c = ferrite_ui::cursor::arrow(ferrite_ui::Color::hex(accent), 1.0);
+    let buf = MemoryRenderBuffer::from_slice(
+        &c.image.data,
+        // tiny-skia's RGBA bytes are DRM's ABGR8888 (little-endian).
+        Fourcc::Abgr8888,
+        (c.image.width as i32, c.image.height as i32),
         1,
         Transform::Normal,
         None,
-    )
+    );
+    (buf, Point::from(c.hotspot))
 }
