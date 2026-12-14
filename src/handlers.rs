@@ -137,18 +137,39 @@ impl SelectionHandler for Ferrite {
     /// The compositor's own clipboard content (a screenshot's PNG).
     type SelectionUserData = Option<std::sync::Arc<Vec<u8>>>;
 
+    /// A Wayland app copied: X11 apps see it too.
+    fn new_selection(
+        &mut self,
+        ty: smithay::wayland::selection::SelectionTarget,
+        source: Option<smithay::wayland::selection::SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(e) = xwm.new_selection(ty, source.map(|s| s.mime_types()))
+        {
+            tracing::warn!("clipboard to X11: {e}");
+        }
+    }
+
+    /// A Wayland app pastes what we own: a screenshot, or an X11 app's copy.
     fn send_selection(
         &mut self,
-        _ty: smithay::wayland::selection::SelectionTarget,
+        ty: smithay::wayland::selection::SelectionTarget,
         mime_type: String,
         fd: std::os::fd::OwnedFd,
         _seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
-        if mime_type == "image/png"
-            && let Some(png) = user_data
+        if let Some(png) = user_data {
+            if mime_type == "image/png" {
+                crate::screenshot::send_png(png.clone(), fd);
+            }
+            return;
+        }
+        if let Some(xwm) = self.xwm.as_mut()
+            && let Err(e) = xwm.send_selection(ty, mime_type, fd, self.loop_handle.clone())
         {
-            crate::screenshot::send_png(png.clone(), fd);
+            tracing::warn!("clipboard from X11: {e}");
         }
     }
 }

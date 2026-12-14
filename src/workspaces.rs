@@ -20,6 +20,30 @@ pub const OPEN_ANIMATION: Duration = Duration::from_millis(180);
 pub enum Snap {
     Left,
     Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Snap {
+    fn left(self) -> bool {
+        matches!(self, Snap::Left | Snap::TopLeft | Snap::BottomLeft)
+    }
+
+    /// Super+Up (`up`) or Super+Down from here; None: not a tiling move
+    /// (Super+Up on a top quarter maximizes instead).
+    pub fn vertical(self, up: bool) -> Option<Snap> {
+        Some(match (self, up) {
+            (Snap::Left, true) => Snap::TopLeft,
+            (Snap::Right, true) => Snap::TopRight,
+            (Snap::Left, false) => Snap::BottomLeft,
+            (Snap::Right, false) => Snap::BottomRight,
+            (Snap::BottomLeft, true) | (Snap::TopLeft, false) => Snap::Left,
+            (Snap::BottomRight, true) | (Snap::TopRight, false) => Snap::Right,
+            _ => return None,
+        })
+    }
 }
 
 /// All windows of the workspace side by side, to pick one.
@@ -133,16 +157,22 @@ impl Ferrite {
 
     fn snap_rect(&self, work: Rectangle<i32, Logical>, side: Snap) -> Rectangle<i32, Logical> {
         let half = work.size.w / 2;
-        match side {
-            Snap::Left => Rectangle::new(work.loc, (half, work.size.h).into()),
-            Snap::Right => Rectangle::new(
-                (work.loc.x + half, work.loc.y).into(),
-                (work.size.w - half, work.size.h).into(),
-            ),
-        }
+        let mid = work.size.h / 2;
+        let (x, w) = if side.left() {
+            (work.loc.x, half)
+        } else {
+            (work.loc.x + half, work.size.w - half)
+        };
+        let (y, h) = match side {
+            Snap::Left | Snap::Right => (work.loc.y, work.size.h),
+            Snap::TopLeft | Snap::TopRight => (work.loc.y, mid),
+            Snap::BottomLeft | Snap::BottomRight => (work.loc.y + mid, work.size.h - mid),
+        };
+        Rectangle::new((x, y).into(), (w, h).into())
     }
 
-    /// Fill half the screen (Super+Left/Right, or dragging to an edge).
+    /// Fill half or a quarter of the screen (Super+arrows, or dragging to
+    /// an edge or corner).
     pub fn snap(&mut self, window: &Window, side: Snap) {
         let Some(geo) = self.space.element_geometry(window) else {
             return;
@@ -170,19 +200,23 @@ impl Ferrite {
         let size = (r.size.w, r.size.h - tb).into();
         let loc: Point<i32, Logical> = (r.loc.x, r.loc.y + tb).into();
         if let Some(t) = window.toplevel() {
+            use xdg_toplevel::State::{TiledBottom, TiledLeft, TiledRight, TiledTop};
+            // "Tiled" on the sides that touch another tile or the screen edge.
+            let top = !matches!(side, Snap::BottomLeft | Snap::BottomRight);
+            let bottom = !matches!(side, Snap::TopLeft | Snap::TopRight);
             t.with_pending_state(|s| {
-                s.states.set(xdg_toplevel::State::TiledTop);
-                s.states.set(xdg_toplevel::State::TiledBottom);
-                s.states.set(if side == Snap::Left {
-                    xdg_toplevel::State::TiledLeft
-                } else {
-                    xdg_toplevel::State::TiledRight
-                });
-                s.states.unset(if side == Snap::Left {
-                    xdg_toplevel::State::TiledRight
-                } else {
-                    xdg_toplevel::State::TiledLeft
-                });
+                for (st, on) in [
+                    (TiledTop, top),
+                    (TiledBottom, bottom),
+                    (TiledLeft, side.left()),
+                    (TiledRight, !side.left()),
+                ] {
+                    if on {
+                        s.states.set(st);
+                    } else {
+                        s.states.unset(st);
+                    }
+                }
             });
         }
         self.request_size(window, size);
@@ -234,6 +268,29 @@ impl Ferrite {
         })?;
         let work = self.work_area_at(pos)?;
         let m = 4.0;
+        // Corners: a quarter. Touching an edge near a corner counts.
+        let c = 48.0;
+        let (l, r) = (out.loc.x as f64, (out.loc.x + out.size.w) as f64);
+        let (t, b) = (out.loc.y as f64, (out.loc.y + out.size.h) as f64);
+        let at_left = pos.x <= l + m;
+        let at_right = pos.x >= r - m;
+        let at_top = pos.y <= t + m;
+        // The bottom corners sit just above the panel.
+        let low = pos.y >= b - crate::shell::PANEL_HEIGHT as f64 - c;
+        let corner = if (at_top && pos.x <= l + c) || (at_left && pos.y <= t + c) {
+            Some(Snap::TopLeft)
+        } else if (at_top && pos.x >= r - c) || (at_right && pos.y <= t + c) {
+            Some(Snap::TopRight)
+        } else if at_left && low {
+            Some(Snap::BottomLeft)
+        } else if at_right && low {
+            Some(Snap::BottomRight)
+        } else {
+            None
+        };
+        if let Some(q) = corner {
+            return Some((Some(q), self.snap_rect(work, q)));
+        }
         if pos.x <= out.loc.x as f64 + m {
             Some((Some(Snap::Left), self.snap_rect(work, Snap::Left)))
         } else if pos.x >= (out.loc.x + out.size.w) as f64 - m {

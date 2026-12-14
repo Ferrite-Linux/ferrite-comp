@@ -5,6 +5,13 @@
 
 use std::process::Stdio;
 
+use std::os::fd::OwnedFd;
+
+use smithay::wayland::selection::SelectionTarget;
+use smithay::wayland::selection::data_device::{
+    clear_data_device_selection, current_data_device_selection_userdata,
+    request_data_device_client_selection, set_data_device_selection,
+};
 use smithay::{
     delegate_xwayland_shell,
     desktop::Window,
@@ -102,6 +109,51 @@ impl Ferrite {
 impl XwmHandler for Ferrite {
     fn xwm_state(&mut self, _: XwmId) -> &mut X11Wm {
         self.xwm.as_mut().expect("xwm")
+    }
+
+    // ---- clipboard between X11 and Wayland apps ----
+
+    /// X11 apps may read the clipboard only while one of them has the
+    /// keyboard (as on Wayland, where only the focused app can paste).
+    fn allow_selection_access(&mut self, _: XwmId, selection: SelectionTarget) -> bool {
+        selection == SelectionTarget::Clipboard
+            && self
+                .seat
+                .get_keyboard()
+                .and_then(|k| k.current_focus())
+                .is_some_and(|f| matches!(f, crate::state::Focus::X11(_)))
+    }
+
+    /// An X11 app pastes what a Wayland app (or the compositor) copied.
+    fn send_selection(
+        &mut self,
+        _: XwmId,
+        selection: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        if selection != SelectionTarget::Clipboard {
+            return;
+        }
+        if let Err(e) = request_data_device_client_selection(&self.seat, mime_type.clone(), fd) {
+            // Not a client's selection: maybe ours (a screenshot).
+            tracing::debug!("x11 paste of {mime_type}: {e:?}");
+        }
+    }
+
+    /// An X11 app copied: offer it to Wayland apps.
+    fn new_selection(&mut self, _: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        if selection == SelectionTarget::Clipboard {
+            set_data_device_selection(&self.display_handle, &self.seat, mime_types, None);
+        }
+    }
+
+    fn cleared_selection(&mut self, _: XwmId, selection: SelectionTarget) {
+        if selection == SelectionTarget::Clipboard
+            && current_data_device_selection_userdata(&self.seat).is_some()
+        {
+            clear_data_device_selection(&self.display_handle, &self.seat);
+        }
     }
 
     fn new_window(&mut self, _: XwmId, _: X11Surface) {}

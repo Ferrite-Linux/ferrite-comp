@@ -369,9 +369,20 @@ impl Ferrite {
                     self.close(&w);
                 }
             }
-            "maximize" => {
+            "maximize" | "tile-down" => {
                 if let Some(w) = focused {
-                    self.toggle_maximize(&w);
+                    let up = action == "maximize";
+                    let snapped = crate::wm::win_state(&w).borrow().snapped;
+                    match snapped.and_then(|s| s.vertical(up)) {
+                        // A half becomes a quarter and back.
+                        Some(to) => self.snap(&w, to),
+                        None if up => self.toggle_maximize(&w),
+                        None => {
+                            if crate::wm::is_maximized(&w) {
+                                self.toggle_maximize(&w);
+                            }
+                        }
+                    }
                 }
             }
             "minimize" => {

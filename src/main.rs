@@ -185,6 +185,9 @@ fn main() {
             "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
              XDG_SESSION_TYPE XDG_SESSION_DESKTOP 2>/dev/null",
         );
+        // The polkit agent (password prompts for admin actions); started
+        // again if it ever stops.
+        spawn("while ferrite-polkit; [ $? -ne 127 ]; do sleep 2; done");
     }
 
     let mut child = command.split_first().and_then(|(prog, rest)| {
