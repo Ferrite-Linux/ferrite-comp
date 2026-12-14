@@ -4,7 +4,7 @@
 
 use chrono::{Datelike, Local, NaiveDate};
 use ferrite_ui::theme::text;
-use ferrite_ui::{Color, FontWeight, Glyph, Key, Rect, Ui, radius, space};
+use ferrite_ui::{Color, FontWeight, Glyph, Hue, Key, Rect, Ui, canvas, radius, space};
 
 use crate::notify::Note;
 use crate::shell::{Action, Clicks, Menu};
@@ -65,12 +65,9 @@ fn slider(ui: &mut Ui, clicks: &Clicks, r: Rect, value: f32, max: f32) -> Option
     let t = ui.theme.clone();
     let track = Rect::new(r.x, r.y + r.h / 2.0 - 3.0, r.w, 6.0);
     let f = (value / max).clamp(0.0, 1.0);
-    ui.fill(track, 3.0, t.surface_active);
-    ui.fill(
-        Rect::new(track.x, track.y, track.w * f, track.h),
-        3.0,
-        t.accent,
-    );
+    ui.fill(track, 3.0, t.track);
+    let filled = Rect::new(track.x, track.y, (track.w * f).max(track.h), track.h);
+    canvas::fill_rect_gradient_h(ui.pix, filled, 3.0, t.accent, t.accent_2);
     let knob = Rect::new(
         track.x + track.w * f - 9.0,
         r.y + r.h / 2.0 - 9.0,
@@ -78,15 +75,11 @@ fn slider(ui: &mut Ui, clicks: &Clicks, r: Rect, value: f32, max: f32) -> Option
         18.0,
     );
     let active = clicks.pressed_in(r) && (ui.input.down || ui.input.released);
-    ui.fill(
-        knob,
-        9.0,
-        if active || clicks.hovered(r) {
-            Color::hex(0xffffff)
-        } else {
-            t.text.mix(Color::hex(0xffffff), 0.5)
-        },
-    );
+    ui.shadow(knob, 9.0, ferrite_ui::elevation::LOW);
+    ui.fill(knob, 9.0, Color::hex(0xffffff));
+    if active || clicks.hovered(r) {
+        ui.stroke(knob, 9.0, 2.0, t.accent.with_alpha(160));
+    }
     if active && let Some(p) = clicks.pointer() {
         let v = ((p.0 - track.x) / track.w).clamp(0.0, 1.0) * max;
         if (v - value).abs() > 0.004 {
@@ -112,6 +105,7 @@ fn tile(
     ui: &mut Ui,
     clicks: &Clicks,
     r: Rect,
+    hue: Hue,
     g: Glyph,
     title: &str,
     sub: &str,
@@ -120,32 +114,39 @@ fn tile(
 ) -> bool {
     let t = ui.theme.clone();
     let hov = enabled && clicks.hovered(r);
+    // On: the tile takes on its own colour (Wi-Fi teal, night light amber...)
+    // with the glyph on a disc of it; off: a plain tile.
+    let tint = hue.color();
     let bg = if on {
-        if hov { t.accent_hover } else { t.accent }
+        t.surface.mix(tint, if hov { 0.3 } else { 0.22 })
     } else if hov {
         t.surface_hover
     } else {
         t.surface
     };
     ui.fill(r, radius::L, bg);
-    let fg = if on {
-        t.on_accent
-    } else if enabled {
-        t.text
+    if on {
+        ui.stroke(r, radius::L, 1.0, tint.with_alpha(90));
+    }
+    let fg = if enabled { t.text } else { t.text_faint };
+    let dim = t.text_dim;
+    let disc = Rect::new(r.x + space::S + 2.0, r.y + (r.h - 30.0) / 2.0, 30.0, 30.0);
+    if on {
+        let (a, b) = hue.gradient();
+        canvas::fill_rect_gradient(ui.pix, disc, 15.0, a, b);
     } else {
-        t.text_faint
-    };
-    let dim = if on {
-        t.on_accent.with_alpha(210)
-    } else {
-        t.text_dim
-    };
+        ui.fill(
+            disc,
+            15.0,
+            t.track.with_alpha(if t.dark { 255 } else { 160 }),
+        );
+    }
     ui.glyph(
         g,
-        Rect::new(r.x + space::M, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0),
-        fg,
+        disc.center(17.0, 17.0),
+        if on { Color::hex(0xffffff) } else { fg },
     );
-    let x = r.x + space::M + 32.0;
+    let x = r.x + space::M + 34.0;
     let w = r.w - (x - r.x) - space::S;
     if sub.is_empty() {
         ui.text_in(
@@ -337,6 +338,7 @@ pub fn draw_quick(
         ui,
         clicks,
         cell(0, y),
+        Hue::Teal,
         if n.wifi_enabled {
             Glyph::Wifi
         } else {
@@ -359,6 +361,7 @@ pub fn draw_quick(
         ui,
         clicks,
         cell(1, y),
+        Hue::Ocean,
         Glyph::Bluetooth,
         "Bluetooth",
         &bt_sub,
@@ -371,6 +374,7 @@ pub fn draw_quick(
         ui,
         clicks,
         cell(2, y),
+        Hue::Violet,
         if dnd { Glyph::BellOff } else { Glyph::Bell },
         "Do not disturb",
         if dnd { "On" } else { "Off" },
@@ -383,6 +387,7 @@ pub fn draw_quick(
         ui,
         clicks,
         cell(3, y),
+        Hue::Amber,
         Glyph::Moon,
         "Night light",
         if night { "On" } else { "Off" },
@@ -402,6 +407,7 @@ pub fn draw_quick(
         ui,
         clicks,
         cell(4, y),
+        Hue::Moss,
         Glyph::Gauge,
         "Power mode",
         &prof_sub,
@@ -421,6 +427,7 @@ pub fn draw_quick(
         ui,
         clicks,
         cell(5, y),
+        Hue::Rose,
         if s.mic_muted {
             Glyph::MicOff
         } else {

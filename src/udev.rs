@@ -813,32 +813,40 @@ impl Ferrite {
                 );
             }
             for t in &shell.toasts {
+                // Sliding in from the right while fading in.
+                let p = crate::shell::Shell::toast_progress(t);
+                let mut loc = t.region.rect.loc;
+                if let Some(p) = p {
+                    loc.x += ((1.0 - p) * 28.0).round() as i32;
+                }
                 elements.extend(
-                    memory(
-                        renderer,
-                        &t.region.buffer,
-                        t.region.rect.loc,
-                        None,
-                        Kind::Unspecified,
-                    )
-                    .map(plain),
+                    memory(renderer, &t.region.buffer, loc, p, Kind::Unspecified).map(plain),
                 );
-                elements.extend(
-                    shadow(renderer, &shell.shadows.toast, t.region.rect)
-                        .into_iter()
-                        .map(plain),
-                );
-            }
-            if panel_visible {
-                if let Some((_, r)) = shell.menu.as_ref() {
+                if p.is_none() {
                     elements.extend(
-                        memory(renderer, &r.buffer, r.rect.loc, None, Kind::Unspecified).map(plain),
-                    );
-                    elements.extend(
-                        shadow(renderer, &shell.shadows.menu, r.rect)
+                        shadow(renderer, &shell.shadows.toast, t.region.rect)
                             .into_iter()
                             .map(plain),
                     );
+                }
+            }
+            if panel_visible {
+                let p = shell.menu_progress();
+                if let Some((_, r)) = shell.menu.as_ref() {
+                    // Rising into place from just above the panel.
+                    let mut loc = r.rect.loc;
+                    if let Some(p) = p {
+                        loc.y += ((1.0 - p) * 12.0).round() as i32;
+                    }
+                    elements
+                        .extend(memory(renderer, &r.buffer, loc, p, Kind::Unspecified).map(plain));
+                    if p.is_none() {
+                        elements.extend(
+                            shadow(renderer, &shell.shadows.menu, r.rect)
+                                .into_iter()
+                                .map(plain),
+                        );
+                    }
                 }
                 elements.extend(
                     memory(
@@ -1221,10 +1229,15 @@ impl Udev {
     }
 }
 
+/// The normal pointer is drawn at this fraction of its design size (18.5 px
+/// tall at 1x becomes about 15 px).
+const CURSOR_BASE: f64 = 0.8;
+
 /// The pointer in the accent colour (see ferrite_ui::cursor), with its hotspot.
 fn cursor_buffer(accent: u32, size: f64) -> (MemoryRenderBuffer, Point<i32, Logical>) {
-    // Drawn at twice the size and scaled down: sharp on HiDPI screens.
-    let size = size.clamp(1.0, 3.0);
+    // Drawn at twice the size and scaled down: sharp on HiDPI screens. The
+    // normal size is a little smaller than the shape's design size.
+    let size = size.clamp(1.0, 3.0) * CURSOR_BASE;
     let c = ferrite_ui::cursor::arrow(ferrite_ui::Color::hex(accent), (2.0 * size) as f32);
     let buf = MemoryRenderBuffer::from_slice(
         &c.image.data,

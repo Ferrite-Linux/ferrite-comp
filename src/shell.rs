@@ -270,6 +270,10 @@ pub struct Shell {
     theme: Theme,
     pub panel: Region,
     pub menu: Option<(Menu, Region)>,
+    /// When the open menu appeared, while its animation runs.
+    menu_opened: Option<Instant>,
+    /// Menus and notifications slide in (off with reduce motion).
+    animate: bool,
     /// One per output.
     pub wallpapers: Vec<(Rectangle<i32, Logical>, MemoryRenderBuffer)>,
     wallpaper_name: String,
@@ -328,6 +332,8 @@ pub struct Toast {
     pub note: Note,
     pub region: Region,
     until: Option<Instant>,
+    /// When it appeared, while it slides in.
+    shown: Option<Instant>,
 }
 
 pub struct LockScreen {
@@ -358,6 +364,15 @@ fn draw_icon(ui: &mut Ui, img: Option<&Arc<Image>>, name: &str, r: Rect) {
     }
 }
 
+const MENU_ANIMATION: Duration = Duration::from_millis(170);
+const TOAST_ANIMATION: Duration = Duration::from_millis(260);
+
+/// Eased progress (0..1) of an animation that started at `start`.
+fn ease(start: Instant, length: Duration) -> Option<f32> {
+    let p = start.elapsed().as_secs_f32() / length.as_secs_f32();
+    (p < 1.0).then(|| 1.0 - (1.0 - p).powi(3))
+}
+
 impl Shell {
     pub fn new(cfg: &ferrite_config::Config) -> Self {
         let mut shell = Self {
@@ -365,6 +380,8 @@ impl Shell {
             theme: Theme::default(),
             panel: Region::new(Rectangle::default()),
             menu: None,
+            menu_opened: None,
+            animate: true,
             wallpapers: Vec::new(),
             wallpaper_name: String::new(),
             primary: Rectangle::default(),
@@ -400,6 +417,7 @@ impl Shell {
     /// Apply desktop settings (accent, wallpaper, clock).
     pub fn set_config(&mut self, cfg: &ferrite_config::Config) {
         self.theme = crate::desktop::theme_for(cfg);
+        self.animate = cfg.windows.animations && !cfg.accessibility.reduce_motion;
         self.dnd = cfg.notifications.do_not_disturb;
         self.night = cfg.night_light.enabled;
         self.favorites = cfg.launcher.favorites.clone();
@@ -606,6 +624,7 @@ impl Shell {
                     note,
                     region: Region::new(Rectangle::default()),
                     until,
+                    shown: self.animate.then(Instant::now),
                 },
             );
             while self.toasts.len() > MAX_TOASTS {
@@ -640,6 +659,31 @@ impl Shell {
 
     pub fn menu_open(&self) -> Option<Menu> {
         self.menu.as_ref().map(|(m, _)| *m)
+    }
+
+    /// How far the open menu's entrance is (0..1, eased); None when done.
+    pub fn menu_progress(&self) -> Option<f32> {
+        ease(self.menu_opened?, MENU_ANIMATION)
+    }
+
+    /// The same for a notification sliding in.
+    pub fn toast_progress(t: &Toast) -> Option<f32> {
+        ease(t.shown?, TOAST_ANIMATION)
+    }
+
+    /// Something is moving: keep drawing frames. Forgets finished animations.
+    pub fn animating(&mut self) -> bool {
+        let was = self.menu_opened.is_some() || self.toasts.iter().any(|t| t.shown.is_some());
+        if self.menu_progress().is_none() {
+            self.menu_opened = None;
+        }
+        for t in &mut self.toasts {
+            if Self::toast_progress(t).is_none() {
+                t.shown = None;
+            }
+        }
+        // True once more after the end, so the final state gets drawn.
+        was
     }
 
     pub fn toggle_menu(&mut self, menu: Menu) {
@@ -698,6 +742,7 @@ impl Shell {
             region.mem.focus = Some(ferrite_ui::ui::id("Search"));
         }
         self.menu = Some((menu, region));
+        self.menu_opened = self.animate.then(Instant::now);
     }
 
     pub fn close_menu(&mut self) {
@@ -1061,7 +1106,8 @@ impl Shell {
         }
         if panel.dirty {
             let open = menu.as_ref().map(|(m, _)| *m);
-            let clear = theme.chrome;
+            // A little of the wallpaper's colour shows through the panel.
+            let clear = theme.chrome.with_alpha(if theme.dark { 212 } else { 196 });
             panel.draw(text, theme, clear, |ui, clicks| {
                 draw_panel(
                     ui,
@@ -1870,7 +1916,7 @@ fn draw_power(
 /// Titlebar colours, shared with the compositor's window outline.
 pub fn titlebar_color(t: &Theme, active: bool) -> Color {
     if active {
-        Color::hex(0x221e1b)
+        t.surface.mix(t.chrome, 0.1)
     } else {
         t.chrome
     }
@@ -1986,12 +2032,11 @@ fn wallpaper_pixmap(w: i32, h: i32, name: &str) -> tiny_skia::Pixmap {
     {
         return pix;
     }
-    let (top, bottom, glow) = ferrite_config::WALLPAPERS
+    let wp = ferrite_config::WALLPAPERS
         .iter()
-        .find(|(n, ..)| n.eq_ignore_ascii_case(name))
-        .map(|(_, t, b, g)| (*t, *b, *g))
-        .unwrap_or((0x1d1714, 0x0f0c0a, 0xd9631e));
-    ferrite_ui::wallpaper::render(w, h, top, bottom, glow)
+        .find(|wp| wp.name.eq_ignore_ascii_case(name))
+        .unwrap_or(&ferrite_config::WALLPAPERS[0]);
+    ferrite_ui::wallpaper::render_preset(w, h, wp)
 }
 
 /// The lock screen's backdrop: the wallpaper, heavily blurred and darkened.
@@ -2357,7 +2402,8 @@ fn blit(dst: &mut tiny_skia::Pixmap, src: &tiny_skia::Pixmap, x: f32, y: f32) {
 /// power menu and the lock screen to PNGs in `dir`.
 pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let cfg = ferrite_config::Config::default();
+    // The user's style and wallpaper, so both styles can be reviewed.
+    let cfg = ferrite_config::Config::load();
     let mut shell = Shell::new(&cfg);
     if shell.apps.len() < 6 {
         shell.apps = vec![
@@ -2448,7 +2494,8 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
                         12.0 + i as f32 * 22.0,
                         14.0,
                         FontWeight::Regular,
-                        ui.theme.text,
+                        // A terminal's own colours, whatever the style.
+                        Color::hex(0xece6e2),
                     );
                 }
             },

@@ -155,6 +155,18 @@ fn main() {
             std::env::set_var("QT_QPA_PLATFORM", "wayland;xcb");
             std::env::set_var("SDL_VIDEODRIVER", "wayland");
             std::env::set_var("_JAVA_AWT_WM_NONREPARENTING", "1");
+            // Other toolkits' pointers at the size of ours, and in our style.
+            let cfg = ferrite_config::Config::load();
+            let px = (20.0 * cfg.accessibility.cursor_size.clamp(1.0, 3.0)).round() as u32;
+            std::env::set_var("XCURSOR_SIZE", px.to_string());
+            std::env::set_var(
+                "GTK_THEME",
+                if cfg.light() {
+                    "Adwaita"
+                } else {
+                    "Adwaita:dark"
+                },
+            );
             // Proxy settings (Settings → Network) for the apps we start.
             for (k, v) in user_environment() {
                 std::env::set_var(k, v);

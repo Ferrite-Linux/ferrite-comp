@@ -77,6 +77,7 @@ impl Ferrite {
             self.tick_update_ready();
         }
         if self.overview.is_some()
+            || self.shell.as_mut().is_some_and(|s| s.animating())
             || self
                 .windows
                 .iter()
@@ -230,5 +231,5 @@ impl Ferrite {
 /// The shell's theme for the settings (accent, high contrast, large text).
 pub fn theme_for(cfg: &ferrite_config::Config) -> ferrite_ui::Theme {
     let a = &cfg.accessibility;
-    ferrite_ui::Theme::for_settings(cfg.accent(), a.high_contrast, a.large_text)
+    ferrite_ui::Theme::for_settings(cfg.accent(), cfg.light(), a.high_contrast, a.large_text)
 }
