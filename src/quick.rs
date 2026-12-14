@@ -20,7 +20,8 @@ const PAD: f32 = 14.0;
 const TILE_H: f32 = 58.0;
 
 pub fn quick_height(s: &SysStatus) -> i32 {
-    let mut h = PAD * 2.0 + 36.0 + space::M + 44.0 + space::M + 3.0 * (TILE_H + space::S) - space::S;
+    let mut h =
+        PAD * 2.0 + 36.0 + space::M + 44.0 + space::M + 3.0 * (TILE_H + space::S) - space::S;
     if s.brightness.is_some() {
         h += 44.0;
     }
@@ -29,11 +30,15 @@ pub fn quick_height(s: &SysStatus) -> i32 {
 
 pub fn calendar_height(history: usize) -> i32 {
     let shown = history.clamp(1, 4) as f32;
-    (PAD * 2.0 + 34.0 + 22.0 + 6.0 * 34.0 + space::M + 1.0 + space::M + 26.0 + shown * 62.0 + 46.0) as i32
+    (PAD * 2.0 + 34.0 + 22.0 + 6.0 * 34.0 + space::M + 1.0 + space::M + 26.0 + shown * 62.0 + 46.0)
+        as i32
 }
 
 pub fn tray_menu_height(entries: &[MenuEntry]) -> i32 {
-    let h: f32 = entries.iter().map(|e| if e.separator { 9.0 } else { 32.0 }).sum();
+    let h: f32 = entries
+        .iter()
+        .map(|e| if e.separator { 9.0 } else { 32.0 })
+        .sum();
     (h + 12.0).max(44.0) as i32
 }
 
@@ -61,10 +66,27 @@ fn slider(ui: &mut Ui, clicks: &Clicks, r: Rect, value: f32, max: f32) -> Option
     let track = Rect::new(r.x, r.y + r.h / 2.0 - 3.0, r.w, 6.0);
     let f = (value / max).clamp(0.0, 1.0);
     ui.fill(track, 3.0, t.surface_active);
-    ui.fill(Rect::new(track.x, track.y, track.w * f, track.h), 3.0, t.accent);
-    let knob = Rect::new(track.x + track.w * f - 9.0, r.y + r.h / 2.0 - 9.0, 18.0, 18.0);
+    ui.fill(
+        Rect::new(track.x, track.y, track.w * f, track.h),
+        3.0,
+        t.accent,
+    );
+    let knob = Rect::new(
+        track.x + track.w * f - 9.0,
+        r.y + r.h / 2.0 - 9.0,
+        18.0,
+        18.0,
+    );
     let active = clicks.pressed_in(r) && (ui.input.down || ui.input.released);
-    ui.fill(knob, 9.0, if active || clicks.hovered(r) { Color::hex(0xffffff) } else { t.text.mix(Color::hex(0xffffff), 0.5) });
+    ui.fill(
+        knob,
+        9.0,
+        if active || clicks.hovered(r) {
+            Color::hex(0xffffff)
+        } else {
+            t.text.mix(Color::hex(0xffffff), 0.5)
+        },
+    );
     if active && let Some(p) = clicks.pointer() {
         let v = ((p.0 - track.x) / track.w).clamp(0.0, 1.0) * max;
         if (v - value).abs() > 0.004 {
@@ -86,21 +108,71 @@ fn round_button(ui: &mut Ui, clicks: &Clicks, r: Rect, g: Glyph, on: bool) -> bo
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tile(ui: &mut Ui, clicks: &Clicks, r: Rect, g: Glyph, title: &str, sub: &str, on: bool, enabled: bool) -> bool {
+fn tile(
+    ui: &mut Ui,
+    clicks: &Clicks,
+    r: Rect,
+    g: Glyph,
+    title: &str,
+    sub: &str,
+    on: bool,
+    enabled: bool,
+) -> bool {
     let t = ui.theme.clone();
     let hov = enabled && clicks.hovered(r);
-    let bg = if on { if hov { t.accent_hover } else { t.accent } } else if hov { t.surface_hover } else { t.surface };
+    let bg = if on {
+        if hov { t.accent_hover } else { t.accent }
+    } else if hov {
+        t.surface_hover
+    } else {
+        t.surface
+    };
     ui.fill(r, radius::L, bg);
-    let fg = if on { t.on_accent } else if enabled { t.text } else { t.text_faint };
-    let dim = if on { t.on_accent.with_alpha(210) } else { t.text_dim };
-    ui.glyph(g, Rect::new(r.x + space::M, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0), fg);
+    let fg = if on {
+        t.on_accent
+    } else if enabled {
+        t.text
+    } else {
+        t.text_faint
+    };
+    let dim = if on {
+        t.on_accent.with_alpha(210)
+    } else {
+        t.text_dim
+    };
+    ui.glyph(
+        g,
+        Rect::new(r.x + space::M, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0),
+        fg,
+    );
     let x = r.x + space::M + 32.0;
     let w = r.w - (x - r.x) - space::S;
     if sub.is_empty() {
-        ui.text_in(title, Rect::new(x, r.y, w, r.h), text::SMALL, FontWeight::Semibold, fg, false);
+        ui.text_in(
+            title,
+            Rect::new(x, r.y, w, r.h),
+            text::SMALL,
+            FontWeight::Semibold,
+            fg,
+            false,
+        );
     } else {
-        ui.text_in(title, Rect::new(x, r.y + 10.0, w, 20.0), text::SMALL, FontWeight::Semibold, fg, false);
-        ui.text_in(sub, Rect::new(x, r.y + 29.0, w, 18.0), text::CAPTION, FontWeight::Regular, dim, false);
+        ui.text_in(
+            title,
+            Rect::new(x, r.y + 10.0, w, 20.0),
+            text::SMALL,
+            FontWeight::Semibold,
+            fg,
+            false,
+        );
+        ui.text_in(
+            sub,
+            Rect::new(x, r.y + 29.0, w, 18.0),
+            text::CAPTION,
+            FontWeight::Regular,
+            dim,
+            false,
+        );
     }
     enabled && clicks.clicked(r)
 }
@@ -122,7 +194,15 @@ pub fn battery_text(s: &SysStatus) -> Option<String> {
     })
 }
 
-pub fn draw_quick(ui: &mut Ui, clicks: &Clicks, s: &SysStatus, dnd: bool, night: bool, actions: &mut Vec<Action>, toggle: &mut Option<Option<Menu>>) {
+pub fn draw_quick(
+    ui: &mut Ui,
+    clicks: &Clicks,
+    s: &SysStatus,
+    dnd: bool,
+    night: bool,
+    actions: &mut Vec<Action>,
+    toggle: &mut Option<Option<Menu>>,
+) {
     let t = ui.theme.clone();
     background(ui);
     let w = ui.width();
@@ -132,23 +212,60 @@ pub fn draw_quick(ui: &mut Ui, clicks: &Clicks, s: &SysStatus, dnd: bool, night:
 
     // Battery, Settings and Lock.
     if let Some(bt) = battery_text(s) {
-        let g = if s.battery.as_ref().is_some_and(|b| b.charging) { Glyph::BatteryCharging } else { Glyph::Battery };
+        let g = if s.battery.as_ref().is_some_and(|b| b.charging) {
+            Glyph::BatteryCharging
+        } else {
+            Glyph::Battery
+        };
         ui.glyph(g, Rect::new(x + 2.0, y + 8.0, 20.0, 20.0), t.text);
-        ui.text_in(&bt, Rect::new(x + 30.0, y, iw - 120.0, 36.0), text::SMALL, FontWeight::Medium, t.text, false);
+        ui.text_in(
+            &bt,
+            Rect::new(x + 30.0, y, iw - 120.0, 36.0),
+            text::SMALL,
+            FontWeight::Medium,
+            t.text,
+            false,
+        );
     } else {
-        ui.text_in("Quick settings", Rect::new(x + 2.0, y, iw - 120.0, 36.0), text::SMALL, FontWeight::Semibold, t.text_dim, false);
+        ui.text_in(
+            "Quick settings",
+            Rect::new(x + 2.0, y, iw - 120.0, 36.0),
+            text::SMALL,
+            FontWeight::Semibold,
+            t.text_dim,
+            false,
+        );
     }
-    if round_button(ui, clicks, Rect::new(w - PAD - 36.0, y, 36.0, 36.0), Glyph::Lock, false) {
+    if round_button(
+        ui,
+        clicks,
+        Rect::new(w - PAD - 36.0, y, 36.0, 36.0),
+        Glyph::Lock,
+        false,
+    ) {
         actions.push(Action::Lock);
     }
-    if round_button(ui, clicks, Rect::new(w - PAD - 76.0, y, 36.0, 36.0), Glyph::Gear, false) {
+    if round_button(
+        ui,
+        clicks,
+        Rect::new(w - PAD - 76.0, y, 36.0, 36.0),
+        Glyph::Gear,
+        false,
+    ) {
         actions.push(Action::Launch("ferrite-settings".into()));
     }
     y += 36.0 + space::M;
 
     // Volume.
     let vol = s.volume;
-    if round_button(ui, clicks, Rect::new(x, y + 4.0, 36.0, 36.0), volume_glyph(vol), false) && vol.is_some() {
+    if round_button(
+        ui,
+        clicks,
+        Rect::new(x, y + 4.0, 36.0, 36.0),
+        volume_glyph(vol),
+        false,
+    ) && vol.is_some()
+    {
         actions.push(Action::Sys(SysCmd::ToggleMute));
     }
     let sr = Rect::new(x + 48.0, y, iw - 48.0 - 40.0, 44.0);
@@ -158,15 +275,34 @@ pub fn draw_quick(ui: &mut Ui, clicks: &Clicks, s: &SysStatus, dnd: bool, night:
                 actions.push(Action::Sys(SysCmd::Volume(nv)));
             }
         }
-        None => ui.text_in("No sound output", sr, text::SMALL, FontWeight::Regular, t.text_faint, false),
+        None => ui.text_in(
+            "No sound output",
+            sr,
+            text::SMALL,
+            FontWeight::Regular,
+            t.text_faint,
+            false,
+        ),
     }
-    if round_button(ui, clicks, Rect::new(w - PAD - 36.0, y + 4.0, 36.0, 36.0), Glyph::ChevronRight, false) {
+    if round_button(
+        ui,
+        clicks,
+        Rect::new(w - PAD - 36.0, y + 4.0, 36.0, 36.0),
+        Glyph::ChevronRight,
+        false,
+    ) {
         actions.push(Action::Launch("ferrite-settings sound".into()));
     }
     y += 44.0;
     if let Some(b) = s.brightness {
         ui.glyph(Glyph::Sun, Rect::new(x + 9.0, y + 13.0, 18.0, 18.0), t.text);
-        if let Some(nb) = slider(ui, clicks, Rect::new(x + 48.0, y, iw - 48.0 - 40.0, 44.0), b, 1.0) {
+        if let Some(nb) = slider(
+            ui,
+            clicks,
+            Rect::new(x + 48.0, y, iw - 48.0 - 40.0, 44.0),
+            b,
+            1.0,
+        ) {
             actions.push(Action::Sys(SysCmd::Brightness(nb.max(0.02))));
         }
         y += 44.0;
@@ -175,10 +311,21 @@ pub fn draw_quick(ui: &mut Ui, clicks: &Clicks, s: &SysStatus, dnd: bool, night:
 
     // Tiles.
     let tw = (iw - space::S) / 2.0;
-    let cell = |i: usize, y: f32| Rect::new(x + (i % 2) as f32 * (tw + space::S), y + (i / 2) as f32 * (TILE_H + space::S), tw, TILE_H);
+    let cell = |i: usize, y: f32| {
+        Rect::new(
+            x + (i % 2) as f32 * (tw + space::S),
+            y + (i / 2) as f32 * (TILE_H + space::S),
+            tw,
+            TILE_H,
+        )
+    };
     let n = &s.net;
     let wifi_sub = if !n.has_wifi {
-        if n.kind == "ethernet" { "Wired".to_string() } else { "No Wi-Fi".to_string() }
+        if n.kind == "ethernet" {
+            "Wired".to_string()
+        } else {
+            "No Wi-Fi".to_string()
+        }
     } else if !n.wifi_enabled {
         "Off".into()
     } else if n.kind == "wifi" {
@@ -186,7 +333,20 @@ pub fn draw_quick(ui: &mut Ui, clicks: &Clicks, s: &SysStatus, dnd: bool, night:
     } else {
         "Not connected".into()
     };
-    if tile(ui, clicks, cell(0, y), if n.wifi_enabled { Glyph::Wifi } else { Glyph::WifiOff }, "Wi-Fi", &wifi_sub, n.has_wifi && n.wifi_enabled, n.has_wifi) {
+    if tile(
+        ui,
+        clicks,
+        cell(0, y),
+        if n.wifi_enabled {
+            Glyph::Wifi
+        } else {
+            Glyph::WifiOff
+        },
+        "Wi-Fi",
+        &wifi_sub,
+        n.has_wifi && n.wifi_enabled,
+        n.has_wifi,
+    ) {
         actions.push(Action::Sys(SysCmd::Wifi(!n.wifi_enabled)));
     }
     let (bt_on, bt_sub) = match s.bluetooth {
@@ -195,27 +355,82 @@ pub fn draw_quick(ui: &mut Ui, clicks: &Clicks, s: &SysStatus, dnd: bool, night:
         Some((true, 0)) => (true, "On".into()),
         Some((true, c)) => (true, format!("{c} connected")),
     };
-    if tile(ui, clicks, cell(1, y), Glyph::Bluetooth, "Bluetooth", &bt_sub, bt_on, s.bluetooth.is_some()) {
+    if tile(
+        ui,
+        clicks,
+        cell(1, y),
+        Glyph::Bluetooth,
+        "Bluetooth",
+        &bt_sub,
+        bt_on,
+        s.bluetooth.is_some(),
+    ) {
         actions.push(Action::Sys(SysCmd::Bluetooth(!bt_on)));
     }
-    if tile(ui, clicks, cell(2, y), if dnd { Glyph::BellOff } else { Glyph::Bell }, "Do not disturb", if dnd { "On" } else { "Off" }, dnd, true) {
+    if tile(
+        ui,
+        clicks,
+        cell(2, y),
+        if dnd { Glyph::BellOff } else { Glyph::Bell },
+        "Do not disturb",
+        if dnd { "On" } else { "Off" },
+        dnd,
+        true,
+    ) {
         actions.push(Action::SetDnd(!dnd));
     }
-    if tile(ui, clicks, cell(3, y), Glyph::Moon, "Night light", if night { "On" } else { "Off" }, night, true) {
+    if tile(
+        ui,
+        clicks,
+        cell(3, y),
+        Glyph::Moon,
+        "Night light",
+        if night { "On" } else { "Off" },
+        night,
+        true,
+    ) {
         actions.push(Action::SetNightLight(!night));
     }
     let (prof_sub, prof_on) = match &s.profile {
-        Some((p, _)) => (ferrite_sys::power::profile_label(p).to_string(), p != "balanced"),
+        Some((p, _)) => (
+            ferrite_sys::power::profile_label(p).to_string(),
+            p != "balanced",
+        ),
         None => ("Not available".into(), false),
     };
-    if tile(ui, clicks, cell(4, y), Glyph::Gauge, "Power mode", &prof_sub, prof_on, s.profile.is_some())
-        && let Some((p, all)) = &s.profile
+    if tile(
+        ui,
+        clicks,
+        cell(4, y),
+        Glyph::Gauge,
+        "Power mode",
+        &prof_sub,
+        prof_on,
+        s.profile.is_some(),
+    ) && let Some((p, all)) = &s.profile
         && !all.is_empty()
     {
-        let i = all.iter().position(|x| x == p).map(|i| (i + 1) % all.len()).unwrap_or(0);
+        let i = all
+            .iter()
+            .position(|x| x == p)
+            .map(|i| (i + 1) % all.len())
+            .unwrap_or(0);
         actions.push(Action::Sys(SysCmd::Profile(all[i].clone())));
     }
-    if tile(ui, clicks, cell(5, y), if s.mic_muted { Glyph::MicOff } else { Glyph::Mic }, "Microphone", if s.mic_muted { "Muted" } else { "On" }, !s.mic_muted && s.volume.is_some(), s.volume.is_some()) {
+    if tile(
+        ui,
+        clicks,
+        cell(5, y),
+        if s.mic_muted {
+            Glyph::MicOff
+        } else {
+            Glyph::Mic
+        },
+        "Microphone",
+        if s.mic_muted { "Muted" } else { "On" },
+        !s.mic_muted && s.volume.is_some(),
+        s.volume.is_some(),
+    ) {
         actions.push(Action::Sys(SysCmd::ToggleMicMute));
     }
     if ui.input.keys.contains(&Key::Escape) {
@@ -261,12 +476,32 @@ pub fn draw_calendar(
     let today = Local::now().date_naive();
     let base = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
     let months = base.year() * 12 + base.month0() as i32 + *month_offset;
-    let first = NaiveDate::from_ymd_opt(months.div_euclid(12), months.rem_euclid(12) as u32 + 1, 1).unwrap();
-    ui.text_in(&first.format("%B %Y").to_string(), Rect::new(x + 4.0, y, iw - 120.0, 32.0), text::BODY, FontWeight::Semibold, t.text, false);
-    if round_button(ui, clicks, Rect::new(w - PAD - 32.0, y, 32.0, 32.0), Glyph::ChevronRight, false) {
+    let first = NaiveDate::from_ymd_opt(months.div_euclid(12), months.rem_euclid(12) as u32 + 1, 1)
+        .unwrap();
+    ui.text_in(
+        &first.format("%B %Y").to_string(),
+        Rect::new(x + 4.0, y, iw - 120.0, 32.0),
+        text::BODY,
+        FontWeight::Semibold,
+        t.text,
+        false,
+    );
+    if round_button(
+        ui,
+        clicks,
+        Rect::new(w - PAD - 32.0, y, 32.0, 32.0),
+        Glyph::ChevronRight,
+        false,
+    ) {
         *month_offset += 1;
     }
-    if round_button(ui, clicks, Rect::new(w - PAD - 68.0, y, 32.0, 32.0), Glyph::ChevronLeft, false) {
+    if round_button(
+        ui,
+        clicks,
+        Rect::new(w - PAD - 68.0, y, 32.0, 32.0),
+        Glyph::ChevronLeft,
+        false,
+    ) {
         *month_offset -= 1;
     }
     if *month_offset != 0 {
@@ -281,8 +516,17 @@ pub fn draw_calendar(
     }
     y += 34.0;
     let cw = iw / 7.0;
-    for (i, d) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
-        ui.text_center(d, Rect::new(x + i as f32 * cw, y, cw, 20.0), text::CAPTION, FontWeight::Medium, t.text_faint);
+    for (i, d) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+        .iter()
+        .enumerate()
+    {
+        ui.text_center(
+            d,
+            Rect::new(x + i as f32 * cw, y, cw, 20.0),
+            text::CAPTION,
+            FontWeight::Medium,
+            t.text_faint,
+        );
     }
     y += 22.0;
     let lead = first.weekday().num_days_from_monday() as i64;
@@ -296,8 +540,26 @@ pub fn draw_calendar(
             if is_today {
                 ui.fill(r.center(30.0, 30.0), 15.0, t.accent);
             }
-            let color = if is_today { t.on_accent } else if !inside { t.text_faint } else if col >= 5 { t.text_dim } else { t.text };
-            ui.text_center(&day.day().to_string(), r, text::SMALL, if is_today { FontWeight::Semibold } else { FontWeight::Regular }, color);
+            let color = if is_today {
+                t.on_accent
+            } else if !inside {
+                t.text_faint
+            } else if col >= 5 {
+                t.text_dim
+            } else {
+                t.text
+            };
+            ui.text_center(
+                &day.day().to_string(),
+                r,
+                text::SMALL,
+                if is_today {
+                    FontWeight::Semibold
+                } else {
+                    FontWeight::Regular
+                },
+                color,
+            );
         }
     }
     y += 6.0 * 34.0 + space::M;
@@ -305,7 +567,14 @@ pub fn draw_calendar(
     y += 1.0 + space::M;
 
     // Notifications.
-    ui.text_in("Notifications", Rect::new(x + 4.0, y, iw - 80.0, 22.0), text::SMALL, FontWeight::Semibold, t.text_dim, false);
+    ui.text_in(
+        "Notifications",
+        Rect::new(x + 4.0, y, iw - 80.0, 22.0),
+        text::SMALL,
+        FontWeight::Semibold,
+        t.text_dim,
+        false,
+    );
     if !history.is_empty() {
         let r = Rect::new(w - PAD - 56.0, y - 2.0, 56.0, 26.0);
         if clicks.hovered(r) {
@@ -319,7 +588,13 @@ pub fn draw_calendar(
     y += 26.0;
     let bottom = h - PAD - 40.0;
     if history.is_empty() {
-        ui.text_center("No notifications", Rect::new(x, y, iw, 56.0), text::SMALL, FontWeight::Regular, t.text_faint);
+        ui.text_center(
+            "No notifications",
+            Rect::new(x, y, iw, 56.0),
+            text::SMALL,
+            FontWeight::Regular,
+            t.text_faint,
+        );
     }
     let mut remove = None;
     for (i, p) in history.iter().enumerate() {
@@ -327,14 +602,51 @@ pub fn draw_calendar(
             break;
         }
         let r = Rect::new(x, y, iw, 56.0);
-        ui.fill(r, radius::M, if clicks.hovered(r) { t.surface_hover } else { t.surface });
-        let title = if p.note.summary.is_empty() { p.note.app.clone() } else { p.note.summary.clone() };
+        ui.fill(
+            r,
+            radius::M,
+            if clicks.hovered(r) {
+                t.surface_hover
+            } else {
+                t.surface
+            },
+        );
+        let title = if p.note.summary.is_empty() {
+            p.note.app.clone()
+        } else {
+            p.note.summary.clone()
+        };
         let when = ago(&p.when);
         let (ww, _) = ui.measure(&when, text::CAPTION, FontWeight::Regular);
-        ui.text_in(&title, Rect::new(r.x + space::M, r.y + 8.0, r.w - ww - 3.0 * space::M, 20.0), text::SMALL, FontWeight::Semibold, t.text, false);
-        ui.draw_text(&when, r.right() - space::M - ww, r.y + 10.0, text::CAPTION, FontWeight::Regular, t.text_faint);
-        let body = if p.note.body.is_empty() { p.note.app.clone() } else { p.note.body.replace('\n', " ") };
-        ui.text_in(&body, Rect::new(r.x + space::M, r.y + 29.0, r.w - 2.0 * space::M, 18.0), text::CAPTION, FontWeight::Regular, t.text_dim, false);
+        ui.text_in(
+            &title,
+            Rect::new(r.x + space::M, r.y + 8.0, r.w - ww - 3.0 * space::M, 20.0),
+            text::SMALL,
+            FontWeight::Semibold,
+            t.text,
+            false,
+        );
+        ui.draw_text(
+            &when,
+            r.right() - space::M - ww,
+            r.y + 10.0,
+            text::CAPTION,
+            FontWeight::Regular,
+            t.text_faint,
+        );
+        let body = if p.note.body.is_empty() {
+            p.note.app.clone()
+        } else {
+            p.note.body.replace('\n', " ")
+        };
+        ui.text_in(
+            &body,
+            Rect::new(r.x + space::M, r.y + 29.0, r.w - 2.0 * space::M, 18.0),
+            text::CAPTION,
+            FontWeight::Regular,
+            t.text_dim,
+            false,
+        );
         if clicks.clicked(r) {
             if p.note.actions.iter().any(|(k, _)| k == "default") {
                 actions.push(Action::NoteInvoked(p.note.id, "default".into()));
@@ -349,11 +661,31 @@ pub fn draw_calendar(
     }
     // Do not disturb.
     let r = Rect::new(x, h - PAD - 36.0, iw, 36.0);
-    ui.glyph(if dnd { Glyph::BellOff } else { Glyph::Bell }, Rect::new(r.x + 6.0, r.y + 9.0, 18.0, 18.0), t.text_dim);
-    ui.text_in("Do not disturb", Rect::new(r.x + 34.0, r.y, 200.0, r.h), text::SMALL, FontWeight::Medium, t.text, false);
+    ui.glyph(
+        if dnd { Glyph::BellOff } else { Glyph::Bell },
+        Rect::new(r.x + 6.0, r.y + 9.0, 18.0, 18.0),
+        t.text_dim,
+    );
+    ui.text_in(
+        "Do not disturb",
+        Rect::new(r.x + 34.0, r.y, 200.0, r.h),
+        text::SMALL,
+        FontWeight::Medium,
+        t.text,
+        false,
+    );
     let sw = Rect::new(r.right() - 46.0, r.y + 7.0, 42.0, 22.0);
     ui.fill(sw, 11.0, if dnd { t.accent } else { t.surface_active });
-    ui.fill(Rect::new(if dnd { sw.right() - 20.0 } else { sw.x + 2.0 }, sw.y + 2.0, 18.0, 18.0), 9.0, Color::hex(0xffffff));
+    ui.fill(
+        Rect::new(
+            if dnd { sw.right() - 20.0 } else { sw.x + 2.0 },
+            sw.y + 2.0,
+            18.0,
+            18.0,
+        ),
+        9.0,
+        Color::hex(0xffffff),
+    );
     if clicks.clicked(r) {
         actions.push(Action::SetDnd(!dnd));
     }
@@ -362,17 +694,34 @@ pub fn draw_calendar(
     }
 }
 
-pub fn draw_tray_menu(ui: &mut Ui, clicks: &Clicks, id: &str, entries: &[MenuEntry], actions: &mut Vec<Action>, toggle: &mut Option<Option<Menu>>) {
+pub fn draw_tray_menu(
+    ui: &mut Ui,
+    clicks: &Clicks,
+    id: &str,
+    entries: &[MenuEntry],
+    actions: &mut Vec<Action>,
+    toggle: &mut Option<Option<Menu>>,
+) {
     let t = ui.theme.clone();
     background(ui);
     let w = ui.width();
     let mut y = 6.0;
     if entries.is_empty() {
-        ui.text_center("Nothing here", Rect::new(0.0, 0.0, w, ui.area.h), text::SMALL, FontWeight::Regular, t.text_faint);
+        ui.text_center(
+            "Nothing here",
+            Rect::new(0.0, 0.0, w, ui.area.h),
+            text::SMALL,
+            FontWeight::Regular,
+            t.text_faint,
+        );
     }
     for e in entries {
         if e.separator {
-            ui.fill(Rect::new(space::M, y + 4.0, w - 2.0 * space::M, 1.0), 0.0, t.separator);
+            ui.fill(
+                Rect::new(space::M, y + 4.0, w - 2.0 * space::M, 1.0),
+                0.0,
+                t.separator,
+            );
             y += 9.0;
             continue;
         }
@@ -383,10 +732,21 @@ pub fn draw_tray_menu(ui: &mut Ui, clicks: &Clicks, id: &str, entries: &[MenuEnt
         }
         let indent = e.depth as f32 * 14.0;
         if e.checked == Some(true) {
-            ui.glyph(Glyph::Check, Rect::new(r.x + 8.0 + indent, r.y + 8.0, 16.0, 16.0), t.accent);
+            ui.glyph(
+                Glyph::Check,
+                Rect::new(r.x + 8.0 + indent, r.y + 8.0, 16.0, 16.0),
+                t.accent,
+            );
         }
         let tx = r.x + 32.0 + indent;
-        ui.text_in(&e.label, Rect::new(tx, r.y, r.right() - tx - 8.0, r.h), text::SMALL, FontWeight::Regular, if e.enabled { t.text } else { t.text_faint }, false);
+        ui.text_in(
+            &e.label,
+            Rect::new(tx, r.y, r.right() - tx - 8.0, r.h),
+            text::SMALL,
+            FontWeight::Regular,
+            if e.enabled { t.text } else { t.text_faint },
+            false,
+        );
         if hov && clicks.clicked(r) {
             actions.push(Action::TrayMenuClicked(id.to_string(), e.id));
             *toggle = Some(None);
@@ -413,14 +773,36 @@ pub fn draw_osd(ui: &mut Ui, osd: &Osd) {
     let full = Rect::new(0.0, 0.0, w, h);
     ui.fill(full, h / 2.0, t.chrome.mix(t.surface, 0.6));
     ui.stroke(full, h / 2.0, 1.0, t.border.mix(t.text, 0.08));
-    ui.glyph(osd.glyph, Rect::new(22.0, (h - 22.0) / 2.0, 22.0, 22.0), t.text);
+    ui.glyph(
+        osd.glyph,
+        Rect::new(22.0, (h - 22.0) / 2.0, 22.0, 22.0),
+        t.text,
+    );
     match osd.level {
         Some(l) => {
             let bar = Rect::new(60.0, h / 2.0 - 3.0, w - 60.0 - 64.0, 6.0);
             ui.fill(bar, 3.0, t.surface_active);
-            ui.fill(Rect::new(bar.x, bar.y, bar.w * l.clamp(0.0, 1.0), bar.h), 3.0, t.accent);
-            ui.text_in(&format!("{:.0}", l * 100.0), Rect::new(w - 56.0, 0.0, 36.0, h), text::SMALL, FontWeight::Semibold, t.text, true);
+            ui.fill(
+                Rect::new(bar.x, bar.y, bar.w * l.clamp(0.0, 1.0), bar.h),
+                3.0,
+                t.accent,
+            );
+            ui.text_in(
+                &format!("{:.0}", l * 100.0),
+                Rect::new(w - 56.0, 0.0, 36.0, h),
+                text::SMALL,
+                FontWeight::Semibold,
+                t.text,
+                true,
+            );
         }
-        None => ui.text_in(&osd.label, Rect::new(60.0, 0.0, w - 80.0, h), text::BODY, FontWeight::Medium, t.text, false),
+        None => ui.text_in(
+            &osd.label,
+            Rect::new(60.0, 0.0, w - 80.0, h),
+            text::BODY,
+            FontWeight::Medium,
+            t.text,
+            false,
+        ),
     }
 }

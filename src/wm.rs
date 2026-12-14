@@ -350,7 +350,11 @@ impl Ferrite {
                     if delta.x.abs() + delta.y.abs() < 10.0 {
                         return;
                     }
-                    let w = win_state(&window).borrow().restore.map(|r| r.size.w).unwrap_or(800);
+                    let w = win_state(&window)
+                        .borrow()
+                        .restore
+                        .map(|r| r.size.w)
+                        .unwrap_or(800);
                     *start_loc = (pos.x as i32 - w / 2, pos.y as i32 + TITLEBAR / 2).into();
                     *start_ptr = pos;
                     let new_loc = *start_loc;
@@ -418,11 +422,13 @@ impl Ferrite {
                     t.send_pending_configure();
                 }
             }
-            Some(Grab::Move { window, .. }) if self.snap_preview.take().is_some() => match self.edge_target(pos) {
-                Some((Some(side), _)) => self.snap(&window, side),
-                Some((None, _)) => self.maximize(&window),
-                None => {}
-            },
+            Some(Grab::Move { window, .. }) if self.snap_preview.take().is_some() => {
+                match self.edge_target(pos) {
+                    Some((Some(side), _)) => self.snap(&window, side),
+                    Some((None, _)) => self.maximize(&window),
+                    None => {}
+                }
+            }
             Some(Grab::Move { .. }) => {}
             None => {}
         }

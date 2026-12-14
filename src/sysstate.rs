@@ -82,21 +82,44 @@ fn gather() -> SysStatus {
 
 /// Tell the first playing (or any) media player to play/pause, skip…
 fn media(method: &str) {
-    let Ok(conn) = zbus::blocking::Connection::session() else { return };
-    let Ok(r) = conn.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "ListNames", &()) else {
+    let Ok(conn) = zbus::blocking::Connection::session() else {
+        return;
+    };
+    let Ok(r) = conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "ListNames",
+        &(),
+    ) else {
         return;
     };
     let names: Vec<String> = r.body().deserialize().unwrap_or_default();
-    let players: Vec<&String> = names.iter().filter(|n| n.starts_with("org.mpris.MediaPlayer2.")).collect();
+    let players: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+        .collect();
     let playing = players.iter().find(|p| {
-        conn.call_method(Some(p.as_str()), "/org/mpris/MediaPlayer2", Some("org.freedesktop.DBus.Properties"), "Get", &("org.mpris.MediaPlayer2.Player", "PlaybackStatus"))
-            .ok()
-            .and_then(|r| r.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
-            .and_then(|v| String::try_from(v).ok())
-            .is_some_and(|s| s == "Playing")
+        conn.call_method(
+            Some(p.as_str()),
+            "/org/mpris/MediaPlayer2",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
+        )
+        .ok()
+        .and_then(|r| r.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
+        .and_then(|v| String::try_from(v).ok())
+        .is_some_and(|s| s == "Playing")
     });
     if let Some(p) = playing.or(players.first()) {
-        let _ = conn.call_method(Some(p.as_str()), "/org/mpris/MediaPlayer2", Some("org.mpris.MediaPlayer2.Player"), method, &());
+        let _ = conn.call_method(
+            Some(p.as_str()),
+            "/org/mpris/MediaPlayer2",
+            Some("org.mpris.MediaPlayer2.Player"),
+            method,
+            &(),
+        );
     }
 }
 
@@ -151,7 +174,8 @@ fn worker(rx: Receiver<SysCmd>, poke: StdSender<()>, tx: Sender<SysEvent>) {
     while let Ok(mut cmd) = rx.recv() {
         // Dragging a slider sends many values: only the last one matters.
         while let Ok(next) = rx.try_recv() {
-            let same = std::mem::discriminant(&next) == std::mem::discriminant(&cmd) && matches!(cmd, SysCmd::Volume(_) | SysCmd::Brightness(_));
+            let same = std::mem::discriminant(&next) == std::mem::discriminant(&cmd)
+                && matches!(cmd, SysCmd::Volume(_) | SysCmd::Brightness(_));
             if !same {
                 run(cmd, &tx);
             }
@@ -209,9 +233,23 @@ impl Ferrite {
                     let url = net::portal_url();
                     self.internal_note(
                         "Sign in to the network",
-                        &format!("{} asks you to sign in before you can use the internet.", if s.net.name.is_empty() { "This network" } else { &s.net.name }),
+                        &format!(
+                            "{} asks you to sign in before you can use the internet.",
+                            if s.net.name.is_empty() {
+                                "This network"
+                            } else {
+                                &s.net.name
+                            }
+                        ),
                         "network-wireless",
-                        vec![("default".into(), "Sign in".into(), crate::screenshot::NoteAction::Run(format!("xdg-open {}", crate::screenshot::shell_quote(&url))))],
+                        vec![(
+                            "default".into(),
+                            "Sign in".into(),
+                            crate::screenshot::NoteAction::Run(format!(
+                                "xdg-open {}",
+                                crate::screenshot::shell_quote(&url)
+                            )),
+                        )],
                         false,
                     );
                 } else if s.net.connectivity == "full" {
@@ -228,8 +266,16 @@ impl Ferrite {
                     "This drive is ready to use.",
                     "drive-removable-media",
                     vec![
-                        ("default".into(), "Open".into(), crate::screenshot::NoteAction::Run(format!("ferrite-files {q}"))),
-                        ("eject".into(), "Eject".into(), crate::screenshot::NoteAction::Eject(m.drive.clone())),
+                        (
+                            "default".into(),
+                            "Open".into(),
+                            crate::screenshot::NoteAction::Run(format!("ferrite-files {q}")),
+                        ),
+                        (
+                            "eject".into(),
+                            "Eject".into(),
+                            crate::screenshot::NoteAction::Eject(m.drive.clone()),
+                        ),
                     ],
                     false,
                 );
@@ -248,19 +294,31 @@ impl Ferrite {
             self.watch.warned_critical = false;
             return;
         }
-        let left = b.minutes.map(|m| format!(" About {} left.", fmt_minutes(m))).unwrap_or_default();
+        let left = b
+            .minutes
+            .map(|m| format!(" About {} left.", fmt_minutes(m)))
+            .unwrap_or_default();
         if b.percent <= 5.0 && !self.watch.warned_critical {
             self.watch.warned_critical = true;
             self.internal_note(
                 "Battery almost empty",
-                &format!("{:.0}% left. Plug in now; the computer will turn itself off soon.", b.percent),
+                &format!(
+                    "{:.0}% left. Plug in now; the computer will turn itself off soon.",
+                    b.percent
+                ),
                 "battery-caution",
                 Vec::new(),
                 true,
             );
         } else if b.percent <= 10.0 && !self.watch.warned_low {
             self.watch.warned_low = true;
-            self.internal_note("Battery low", &format!("{:.0}% left.{left}", b.percent), "battery-low", Vec::new(), false);
+            self.internal_note(
+                "Battery low",
+                &format!("{:.0}% left.{left}", b.percent),
+                "battery-low",
+                Vec::new(),
+                false,
+            );
         }
     }
 

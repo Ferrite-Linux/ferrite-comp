@@ -67,10 +67,18 @@ pub fn spawn(cmd: &str) {
 
 /// KEY=VALUE lines from ~/.config/environment.d/*.conf.
 fn user_environment() -> Vec<(String, String)> {
-    let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
     let dir = std::path::Path::new(&home).join(".config/environment.d");
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "conf")).collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "conf"))
+        .collect();
     files.sort();
     let mut out = Vec::new();
     for f in files {
@@ -81,7 +89,9 @@ fn user_environment() -> Vec<(String, String)> {
             }
             if let Some((k, v)) = line.split_once('=')
                 && !k.trim().is_empty()
-                && k.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && k.trim()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
             {
                 out.push((k.trim().to_string(), v.trim().trim_matches('"').to_string()));
             }

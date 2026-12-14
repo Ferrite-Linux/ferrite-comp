@@ -29,7 +29,12 @@ impl Ferrite {
             self.tick_night_light();
             self.tick_restrictions();
         }
-        if self.overview.is_some() || self.windows.iter().any(|w| crate::wm::win_state(w).borrow().opened.is_some()) {
+        if self.overview.is_some()
+            || self
+                .windows
+                .iter()
+                .any(|w| crate::wm::win_state(w).borrow().opened.is_some())
+        {
             self.needs_redraw = true;
         }
         let idle = self.config.lock.idle_minutes;

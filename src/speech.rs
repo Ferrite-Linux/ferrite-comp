@@ -14,7 +14,11 @@ pub fn say(text: &str, interrupt: bool) {
     if interrupt {
         cmd.arg("--cancel");
     }
-    let child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     match child {
         Ok(mut c) => {
             if let Some(mut i) = c.stdin.take() {

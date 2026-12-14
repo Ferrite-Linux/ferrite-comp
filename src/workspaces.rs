@@ -40,7 +40,11 @@ impl Ferrite {
 
     /// Windows of the current workspace, in taskbar order.
     pub fn task_windows(&self) -> Vec<Window> {
-        self.windows.iter().filter(|w| self.window_workspace(w) == self.workspace).cloned().collect()
+        self.windows
+            .iter()
+            .filter(|w| self.window_workspace(w) == self.workspace)
+            .cloned()
+            .collect()
     }
 
     pub fn workspace_info(&self) -> crate::shell::WsInfo {
@@ -48,7 +52,9 @@ impl Ferrite {
         crate::shell::WsInfo {
             current: self.workspace.min(count - 1),
             count,
-            occupied: (0..count).map(|i| self.windows.iter().any(|w| self.window_workspace(w) == i)).collect(),
+            occupied: (0..count)
+                .map(|i| self.windows.iter().any(|w| self.window_workspace(w) == i))
+                .collect(),
         }
     }
 
@@ -74,12 +80,20 @@ impl Ferrite {
             if self.minimized.contains(&w) || self.window_workspace(&w) != i {
                 continue;
             }
-            let loc = win_state(&w).borrow().last_loc.unwrap_or_else(|| (100, 100).into());
+            let loc = win_state(&w)
+                .borrow()
+                .last_loc
+                .unwrap_or_else(|| (100, 100).into());
             self.map_window(&w, loc, false);
             top = Some(w);
         }
         // The window that was focused here last comes up first.
-        let last = self.ws_focus.get(i).cloned().flatten().filter(|w| self.windows.contains(w));
+        let last = self
+            .ws_focus
+            .get(i)
+            .cloned()
+            .flatten()
+            .filter(|w| self.windows.contains(w));
         self.focus_window(last.or(top));
         if let Some(shell) = self.shell.as_mut() {
             shell.show_osd(crate::quick::Osd {
@@ -121,14 +135,21 @@ impl Ferrite {
         let half = work.size.w / 2;
         match side {
             Snap::Left => Rectangle::new(work.loc, (half, work.size.h).into()),
-            Snap::Right => Rectangle::new((work.loc.x + half, work.loc.y).into(), (work.size.w - half, work.size.h).into()),
+            Snap::Right => Rectangle::new(
+                (work.loc.x + half, work.loc.y).into(),
+                (work.size.w - half, work.size.h).into(),
+            ),
         }
     }
 
     /// Fill half the screen (Super+Left/Right, or dragging to an edge).
     pub fn snap(&mut self, window: &Window, side: Snap) {
-        let Some(geo) = self.space.element_geometry(window) else { return };
-        let Some(work) = self.work_area_at(crate::state::center(geo)) else { return };
+        let Some(geo) = self.space.element_geometry(window) else {
+            return;
+        };
+        let Some(work) = self.work_area_at(crate::state::center(geo)) else {
+            return;
+        };
         let already = win_state(window).borrow().snapped;
         if already == Some(side) {
             self.unsnap(window, None);
@@ -152,8 +173,16 @@ impl Ferrite {
             t.with_pending_state(|s| {
                 s.states.set(xdg_toplevel::State::TiledTop);
                 s.states.set(xdg_toplevel::State::TiledBottom);
-                s.states.set(if side == Snap::Left { xdg_toplevel::State::TiledLeft } else { xdg_toplevel::State::TiledRight });
-                s.states.unset(if side == Snap::Left { xdg_toplevel::State::TiledRight } else { xdg_toplevel::State::TiledLeft });
+                s.states.set(if side == Snap::Left {
+                    xdg_toplevel::State::TiledLeft
+                } else {
+                    xdg_toplevel::State::TiledRight
+                });
+                s.states.unset(if side == Snap::Left {
+                    xdg_toplevel::State::TiledRight
+                } else {
+                    xdg_toplevel::State::TiledLeft
+                });
             });
         }
         self.request_size(window, size);
@@ -173,7 +202,12 @@ impl Ferrite {
         };
         if let Some(t) = window.toplevel() {
             t.with_pending_state(|s| {
-                for st in [xdg_toplevel::State::TiledTop, xdg_toplevel::State::TiledBottom, xdg_toplevel::State::TiledLeft, xdg_toplevel::State::TiledRight] {
+                for st in [
+                    xdg_toplevel::State::TiledTop,
+                    xdg_toplevel::State::TiledBottom,
+                    xdg_toplevel::State::TiledLeft,
+                    xdg_toplevel::State::TiledRight,
+                ] {
                     s.states.unset(st);
                 }
             });
@@ -186,11 +220,18 @@ impl Ferrite {
     }
 
     /// While dragging a window: which edge (if any) it would snap to.
-    pub fn edge_target(&self, pos: Point<f64, Logical>) -> Option<(Option<Snap>, Rectangle<i32, Logical>)> {
+    pub fn edge_target(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(Option<Snap>, Rectangle<i32, Logical>)> {
         if !self.config.windows.edge_snapping {
             return None;
         }
-        let out = self.space.outputs().find_map(|o| self.space.output_geometry(o).filter(|g| g.to_f64().contains(pos)))?;
+        let out = self.space.outputs().find_map(|o| {
+            self.space
+                .output_geometry(o)
+                .filter(|g| g.to_f64().contains(pos))
+        })?;
         let work = self.work_area_at(pos)?;
         let m = 4.0;
         if pos.x <= out.loc.x as f64 + m {
@@ -223,7 +264,12 @@ impl Ferrite {
         }
         let wins: Vec<Window> = self.task_windows();
         let pointer = self.seat.get_pointer().unwrap().current_location();
-        let Some(work) = self.work_area_at(pointer).or_else(|| self.output_geometry()) else { return };
+        let Some(work) = self
+            .work_area_at(pointer)
+            .or_else(|| self.output_geometry())
+        else {
+            return;
+        };
         let n = wins.len().max(1);
         let cols = (n as f64).sqrt().ceil() as usize;
         let rows = n.div_ceil(cols);
@@ -235,17 +281,26 @@ impl Ferrite {
             let size = w.geometry().size;
             let tb = if self.has_ssd(w) { TITLEBAR } else { 0 };
             let (fw, fh) = (size.w.max(1) as f64, (size.h + tb).max(1) as f64);
-            let f = ((cw - pad) as f64 / fw).min((ch - pad) as f64 / fh).min(1.0);
+            let f = ((cw - pad) as f64 / fw)
+                .min((ch - pad) as f64 / fh)
+                .min(1.0);
             let (sw, sh) = ((fw * f) as i32, (fh * f) as i32);
             let (c, r) = ((i % cols) as i32, (i / cols) as i32);
             // The last row is centred when it isn't full.
-            let in_row = if r as usize == rows - 1 { n - (rows - 1) * cols } else { cols };
+            let in_row = if r as usize == rows - 1 {
+                n - (rows - 1) * cols
+            } else {
+                cols
+            };
             let row_off = (cols - in_row) as i32 * cw / 2;
             let x = work.loc.x + pad / 2 + row_off + c * cw + (cw - sw) / 2;
             let y = work.loc.y + pad / 2 + r * ch + (ch - sh) / 2;
             slots.push((w.clone(), Rectangle::new((x, y).into(), (sw, sh).into())));
         }
-        let selected = self.focused_window().and_then(|f| slots.iter().position(|(w, _)| *w == f)).unwrap_or(0);
+        let selected = self
+            .focused_window()
+            .and_then(|f| slots.iter().position(|(w, _)| *w == f))
+            .unwrap_or(0);
         self.overview = Some(Overview { slots, selected });
         self.needs_redraw = true;
     }
@@ -257,10 +312,12 @@ impl Ferrite {
     }
 
     pub fn overview_click(&mut self, pos: Point<f64, Logical>) {
-        let hit = self
-            .overview
-            .as_ref()
-            .and_then(|o| o.slots.iter().find(|(_, r)| r.to_f64().contains(pos)).map(|(w, _)| w.clone()));
+        let hit = self.overview.as_ref().and_then(|o| {
+            o.slots
+                .iter()
+                .find(|(_, r)| r.to_f64().contains(pos))
+                .map(|(w, _)| w.clone())
+        });
         self.close_overview();
         if let Some(w) = hit {
             self.activate(&w);
@@ -268,7 +325,9 @@ impl Ferrite {
     }
 
     pub fn overview_key(&mut self, sym: u32) {
-        let Some(o) = self.overview.as_mut() else { return };
+        let Some(o) = self.overview.as_mut() else {
+            return;
+        };
         let n = o.slots.len();
         match sym {
             keysyms::KEY_Escape => self.close_overview(),
@@ -279,8 +338,12 @@ impl Ferrite {
                     self.activate(&w);
                 }
             }
-            keysyms::KEY_Right | keysyms::KEY_Tab | keysyms::KEY_Down if n > 0 => o.selected = (o.selected + 1) % n,
-            keysyms::KEY_Left | keysyms::KEY_ISO_Left_Tab | keysyms::KEY_Up if n > 0 => o.selected = (o.selected + n - 1) % n,
+            keysyms::KEY_Right | keysyms::KEY_Tab | keysyms::KEY_Down if n > 0 => {
+                o.selected = (o.selected + 1) % n
+            }
+            keysyms::KEY_Left | keysyms::KEY_ISO_Left_Tab | keysyms::KEY_Up if n > 0 => {
+                o.selected = (o.selected + n - 1) % n
+            }
             _ => {}
         }
         self.needs_redraw = true;
@@ -289,7 +352,11 @@ impl Ferrite {
     /// The overview slot under the pointer, for hover.
     pub fn overview_hover(&self) -> Option<usize> {
         let p = self.seat.get_pointer()?.current_location();
-        self.overview.as_ref()?.slots.iter().position(|(_, r)| r.to_f64().contains(p))
+        self.overview
+            .as_ref()?
+            .slots
+            .iter()
+            .position(|(_, r)| r.to_f64().contains(p))
     }
 
     // ---------- zoom ----------
@@ -308,7 +375,9 @@ impl Ferrite {
     pub fn night_light_active(&self) -> bool {
         use chrono::Timelike;
         let now = chrono::Local::now();
-        self.config.night_light.active_at(now.hour() * 60 + now.minute())
+        self.config
+            .night_light
+            .active_at(now.hour() * 60 + now.minute())
     }
 
     /// Check the schedule now and then; apply a change.
@@ -329,13 +398,19 @@ impl Ferrite {
         let user = std::env::var("USER").unwrap_or_default();
         self.restrictions = ferrite_sys::accounts::restrictions(&user);
         if let Some(shell) = self.shell.as_mut() {
-            shell.allowed_apps = self.restrictions.as_ref().map(|r| r.apps.clone()).unwrap_or_default();
+            shell.allowed_apps = self
+                .restrictions
+                .as_ref()
+                .map(|r| r.apps.clone())
+                .unwrap_or_default();
         }
     }
 
     /// May this command be started on this account?
     pub fn app_allowed(&self, cmd: &str) -> bool {
-        let Some(r) = self.restrictions.as_ref() else { return true };
+        let Some(r) = self.restrictions.as_ref() else {
+            return true;
+        };
         if r.apps.is_empty() {
             return true;
         }
@@ -344,7 +419,9 @@ impl Ferrite {
         if matches!(prog, "xdg-open" | "ferrite-settings") {
             return true;
         }
-        let Some(shell) = self.shell.as_ref() else { return true };
+        let Some(shell) = self.shell.as_ref() else {
+            return true;
+        };
         shell.app_commands(&r.apps).iter().any(|c| {
             let p = c.split_whitespace().next().unwrap_or("");
             c == cmd || (!p.is_empty() && p == prog)
@@ -353,8 +430,19 @@ impl Ferrite {
 
     /// Warn once when the day's screen time is nearly used up.
     pub fn tick_restrictions(&mut self) {
-        let Some(limit) = self.restrictions.as_ref().map(|r| r.daily_minutes).filter(|m| *m > 0) else { return };
-        if self.watch.last_usage_check.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        let Some(limit) = self
+            .restrictions
+            .as_ref()
+            .map(|r| r.daily_minutes)
+            .filter(|m| *m > 0)
+        else {
+            return;
+        };
+        if self
+            .watch
+            .last_usage_check
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
             return;
         }
         self.watch.last_usage_check = Some(Instant::now());
@@ -391,7 +479,13 @@ pub fn open_progress(w: &Window) -> Option<f64> {
 pub fn kelvin_rgb(k: u32) -> (f64, f64, f64) {
     let t = (k.clamp(1000, 6500) as f64) / 100.0;
     let g = (99.470_802_586_1 * t.ln() - 161.119_568_166_1) / 255.0;
-    let b = if t >= 66.0 { 1.0 } else if t <= 19.0 { 0.0 } else { (138.517_731_223_1 * (t - 10.0).ln() - 305.044_792_730_7) / 255.0 };
+    let b = if t >= 66.0 {
+        1.0
+    } else if t <= 19.0 {
+        0.0
+    } else {
+        (138.517_731_223_1 * (t - 10.0).ln() - 305.044_792_730_7) / 255.0
+    };
     (1.0, g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
 }
 

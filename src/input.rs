@@ -190,7 +190,10 @@ impl Ferrite {
             |state, mods, handle| {
                 let sym = handle.modified_sym().raw();
                 // The key as on a plain US layout, so shortcuts work in any.
-                let base = handle.raw_latin_sym_or_raw_current_sym().map(|k| k.raw()).unwrap_or(sym);
+                let base = handle
+                    .raw_latin_sym_or_raw_current_sym()
+                    .map(|k| k.raw())
+                    .unwrap_or(sym);
                 let is_logo = matches!(sym, keysyms::KEY_Super_L | keysyms::KEY_Super_R);
                 if state.config.accessibility.sticky_keys
                     && let Some(m) = state.sticky.key(sym, pressed)
@@ -230,7 +233,9 @@ impl Ferrite {
                     if pressed {
                         match sym {
                             keysyms::KEY_Escape => state.finish_screenshot(false),
-                            keysyms::KEY_Return | keysyms::KEY_KP_Enter => state.finish_screenshot(true),
+                            keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                                state.finish_screenshot(true)
+                            }
                             _ => {}
                         }
                     }
@@ -255,7 +260,9 @@ impl Ferrite {
                     .seat
                     .get_keyboard()
                     .and_then(|k| k.current_focus())
-                    .and_then(|f| smithay::wayland::seat::WaylandFocus::wl_surface(&f).map(|s| s.into_owned()))
+                    .and_then(|f| {
+                        smithay::wayland::seat::WaylandFocus::wl_surface(&f).map(|s| s.into_owned())
+                    })
                     .and_then(|f| state.seat.keyboard_shortcuts_inhibitor_for_surface(&f))
                     .is_some_and(|i| i.is_active());
                 if !pressed {
@@ -272,11 +279,19 @@ impl Ferrite {
                     };
                 }
                 if !locked && !inhibited && !crate::keys::is_modifier(sym) {
-                    if let Some(a) = crate::keys::find(&state.bindings, km, base).or_else(|| crate::keys::find(&state.bindings, km, sym)) {
+                    if let Some(a) = crate::keys::find(&state.bindings, km, base)
+                        .or_else(|| crate::keys::find(&state.bindings, km, sym))
+                    {
                         return FilterResult::Intercept(Action::Shortcut(a.to_string()));
                     }
-                    if km.logo && !km.ctrl && !km.alt && (keysyms::KEY_1..=keysyms::KEY_9).contains(&base) {
-                        return FilterResult::Intercept(Action::Workspace((base - keysyms::KEY_1) as usize));
+                    if km.logo
+                        && !km.ctrl
+                        && !km.alt
+                        && (keysyms::KEY_1..=keysyms::KEY_9).contains(&base)
+                    {
+                        return FilterResult::Intercept(Action::Workspace(
+                            (base - keysyms::KEY_1) as usize,
+                        ));
                     }
                 }
                 if shell.wants_keys() && !is_logo {
@@ -366,7 +381,14 @@ impl Ferrite {
             }
             "snap-left" | "snap-right" => {
                 if let Some(w) = focused {
-                    self.snap(&w, if action == "snap-left" { crate::workspaces::Snap::Left } else { crate::workspaces::Snap::Right });
+                    self.snap(
+                        &w,
+                        if action == "snap-left" {
+                            crate::workspaces::Snap::Left
+                        } else {
+                            crate::workspaces::Snap::Right
+                        },
+                    );
                 }
             }
             "cycle" => self.cycle_focus(),
@@ -381,7 +403,11 @@ impl Ferrite {
             }
             "move-next" | "move-prev" => {
                 if let Some(w) = focused {
-                    let to = if action == "move-next" { self.workspace + 1 } else { self.workspace.saturating_sub(1) };
+                    let to = if action == "move-next" {
+                        self.workspace + 1
+                    } else {
+                        self.workspace.saturating_sub(1)
+                    };
                     self.move_to_workspace(&w, to);
                     self.switch_workspace(to);
                 }
@@ -394,7 +420,14 @@ impl Ferrite {
                 let on = cfg.accessibility.screen_reader;
                 let _ = cfg.save();
                 self.apply_config(cfg);
-                crate::speech::say(if on { "Screen reader on" } else { "Screen reader off" }, true);
+                crate::speech::say(
+                    if on {
+                        "Screen reader on"
+                    } else {
+                        "Screen reader off"
+                    },
+                    true,
+                );
             }
             _ => {}
         }
@@ -405,7 +438,13 @@ impl Ferrite {
         if self.app_allowed(cmd) {
             crate::spawn(cmd);
         } else {
-            self.internal_note("Not allowed", "This app isn't allowed on this account.", "dialog-warning", Vec::new(), false);
+            self.internal_note(
+                "Not allowed",
+                "This app isn't allowed on this account.",
+                "dialog-warning",
+                Vec::new(),
+                false,
+            );
         }
     }
 
@@ -413,7 +452,11 @@ impl Ferrite {
         use crate::quick::Osd;
         use crate::sysstate::SysCmd;
         use ferrite_ui::Glyph;
-        let st = self.shell.as_ref().map(|s| s.status.clone()).unwrap_or_default();
+        let st = self
+            .shell
+            .as_ref()
+            .map(|s| s.status.clone())
+            .unwrap_or_default();
         let step = 0.05;
         let osd = match sym {
             keysyms::KEY_XF86AudioRaiseVolume | keysyms::KEY_XF86AudioLowerVolume => {
@@ -424,7 +467,11 @@ impl Ferrite {
                     if let Some(s) = self.shell.as_mut() {
                         s.status.volume = Some((v, false));
                     }
-                    Osd { glyph: crate::quick::volume_glyph(Some((v, false))), level: Some(v), label: String::new() }
+                    Osd {
+                        glyph: crate::quick::volume_glyph(Some((v, false))),
+                        level: Some(v),
+                        label: String::new(),
+                    }
                 })
             }
             keysyms::KEY_XF86AudioMute => {
@@ -433,7 +480,11 @@ impl Ferrite {
                     if let Some(s) = self.shell.as_mut() {
                         s.status.volume = Some((v, !m));
                     }
-                    Osd { glyph: crate::quick::volume_glyph(Some((v, !m))), level: Some(if m { v } else { 0.0 }), label: String::new() }
+                    Osd {
+                        glyph: crate::quick::volume_glyph(Some((v, !m))),
+                        level: Some(if m { v } else { 0.0 }),
+                        label: String::new(),
+                    }
                 })
             }
             keysyms::KEY_XF86AudioMicMute => {
@@ -445,7 +496,11 @@ impl Ferrite {
                 Some(Osd {
                     glyph: if muted { Glyph::MicOff } else { Glyph::Mic },
                     level: None,
-                    label: if muted { "Microphone off".into() } else { "Microphone on".into() },
+                    label: if muted {
+                        "Microphone off".into()
+                    } else {
+                        "Microphone on".into()
+                    },
                 })
             }
             keysyms::KEY_XF86MonBrightnessUp | keysyms::KEY_XF86MonBrightnessDown => {
@@ -456,7 +511,11 @@ impl Ferrite {
                     if let Some(s) = self.shell.as_mut() {
                         s.status.brightness = Some(b);
                     }
-                    Osd { glyph: Glyph::Sun, level: Some(b), label: String::new() }
+                    Osd {
+                        glyph: Glyph::Sun,
+                        level: Some(b),
+                        label: String::new(),
+                    }
                 })
             }
             keysyms::KEY_XF86AudioPlay | keysyms::KEY_XF86AudioPause => {
@@ -700,13 +759,27 @@ impl Ferrite {
                 }
                 ShellAction::TrayClick(id, menu) => {
                     if let Some(t) = self.tray.as_ref() {
-                        let (x, y) = self.seat.get_pointer().map(|p| p.current_location()).map(|p| (p.x as i32, p.y as i32)).unwrap_or_default();
-                        t.send(if menu { crate::tray::TrayCmd::OpenMenu(id) } else { crate::tray::TrayCmd::Activate(id, x, y) });
+                        let (x, y) = self
+                            .seat
+                            .get_pointer()
+                            .map(|p| p.current_location())
+                            .map(|p| (p.x as i32, p.y as i32))
+                            .unwrap_or_default();
+                        t.send(if menu {
+                            crate::tray::TrayCmd::OpenMenu(id)
+                        } else {
+                            crate::tray::TrayCmd::Activate(id, x, y)
+                        });
                     }
                 }
                 ShellAction::TraySecondary(id) => {
                     if let Some(t) = self.tray.as_ref() {
-                        let (x, y) = self.seat.get_pointer().map(|p| p.current_location()).map(|p| (p.x as i32, p.y as i32)).unwrap_or_default();
+                        let (x, y) = self
+                            .seat
+                            .get_pointer()
+                            .map(|p| p.current_location())
+                            .map(|p| (p.x as i32, p.y as i32))
+                            .unwrap_or_default();
                         t.send(crate::tray::TrayCmd::Secondary(id, x, y));
                     }
                 }

@@ -13,7 +13,12 @@ pub struct Mods {
 
 impl Mods {
     pub fn of(m: &ModifiersState) -> Self {
-        Self { logo: m.logo, ctrl: m.ctrl, alt: m.alt, shift: m.shift }
+        Self {
+            logo: m.logo,
+            ctrl: m.ctrl,
+            alt: m.alt,
+            shift: m.shift,
+        }
     }
 }
 
@@ -29,7 +34,11 @@ pub struct Binding {
 pub fn parse(s: &str) -> Option<Binding> {
     let mut mods = Mods::default();
     let mut sym = None;
-    let parts: Vec<&str> = s.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = s
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
     for (i, p) in parts.iter().enumerate() {
         let last = i + 1 == parts.len();
         match p.to_lowercase().as_str() {
@@ -47,7 +56,13 @@ pub fn parse(s: &str) -> Option<Binding> {
             }
         }
     }
-    if sym.is_none() && mods != (Mods { logo: true, ..Default::default() }) {
+    if sym.is_none()
+        && mods
+            != (Mods {
+                logo: true,
+                ..Default::default()
+            })
+    {
         return None;
     }
     Some(Binding { mods, sym })
@@ -55,7 +70,11 @@ pub fn parse(s: &str) -> Option<Binding> {
 
 /// Letters compare without case.
 pub fn lower(sym: u32) -> u32 {
-    if (keysyms::KEY_A..=keysyms::KEY_Z).contains(&sym) { sym + (keysyms::KEY_a - keysyms::KEY_A) } else { sym }
+    if (keysyms::KEY_A..=keysyms::KEY_Z).contains(&sym) {
+        sym + (keysyms::KEY_a - keysyms::KEY_A)
+    } else {
+        sym
+    }
 }
 
 pub fn is_modifier(sym: u32) -> bool {
@@ -85,7 +104,10 @@ pub fn bindings(cfg: &ferrite_config::Config) -> Vec<(String, Binding)> {
 
 pub fn find(binds: &[(String, Binding)], mods: Mods, sym: u32) -> Option<&str> {
     let sym = lower(sym);
-    binds.iter().find(|(_, b)| b.sym == Some(sym) && b.mods == mods).map(|(a, _)| a.as_str())
+    binds
+        .iter()
+        .find(|(_, b)| b.sym == Some(sym) && b.mods == mods)
+        .map(|(a, _)| a.as_str())
 }
 
 /// Sticky keys: a modifier pressed and released alone stays on for the
@@ -108,7 +130,10 @@ impl Sticky {
                 match sym {
                     keysyms::KEY_Shift_L | keysyms::KEY_Shift_R => m.shift = !m.shift,
                     keysyms::KEY_Control_L | keysyms::KEY_Control_R => m.ctrl = !m.ctrl,
-                    keysyms::KEY_Alt_L | keysyms::KEY_Alt_R | keysyms::KEY_Meta_L | keysyms::KEY_Meta_R => m.alt = !m.alt,
+                    keysyms::KEY_Alt_L
+                    | keysyms::KEY_Alt_R
+                    | keysyms::KEY_Meta_L
+                    | keysyms::KEY_Meta_R => m.alt = !m.alt,
                     keysyms::KEY_Super_L | keysyms::KEY_Super_R => m.logo = !m.logo,
                     _ => return None,
                 }
@@ -137,7 +162,16 @@ mod tests {
         assert_eq!(b.sym, Some(keysyms::KEY_Page_Down));
         assert_eq!(parse("Super+e").unwrap().sym, Some(keysyms::KEY_e));
         assert_eq!(parse("Super+E").unwrap().sym, Some(keysyms::KEY_e));
-        assert_eq!(parse("Super").unwrap(), Binding { mods: Mods { logo: true, ..Default::default() }, sym: None });
+        assert_eq!(
+            parse("Super").unwrap(),
+            Binding {
+                mods: Mods {
+                    logo: true,
+                    ..Default::default()
+                },
+                sym: None
+            }
+        );
         assert!(parse("Super+Nonsense").is_none());
         assert!(parse("Ctrl").is_none());
         assert_eq!(parse("Print").unwrap().sym, Some(keysyms::KEY_Print));

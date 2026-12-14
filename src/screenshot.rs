@@ -72,7 +72,12 @@ fn screenshots_dir() -> PathBuf {
     let pictures = cfg
         .lines()
         .find_map(|l| l.strip_prefix("XDG_PICTURES_DIR="))
-        .map(|v| PathBuf::from(v.trim_matches('"').replace("$HOME", &home.to_string_lossy())))
+        .map(|v| {
+            PathBuf::from(
+                v.trim_matches('"')
+                    .replace("$HOME", &home.to_string_lossy()),
+            )
+        })
         .unwrap_or_else(|| home.join("Pictures"));
     pictures.join("Screenshots")
 }
@@ -109,7 +114,11 @@ impl Ferrite {
         let Some(output) = self
             .space
             .outputs()
-            .find(|o| self.space.output_geometry(o).is_some_and(|g| g.to_f64().contains(pos)))
+            .find(|o| {
+                self.space
+                    .output_geometry(o)
+                    .is_some_and(|g| g.to_f64().contains(pos))
+            })
             .or_else(|| self.space.outputs().next())
             .cloned()
         else {
@@ -119,7 +128,11 @@ impl Ferrite {
             return;
         };
         let Some((pixels, w, h)) = self.capture_output(&output) else {
-            self.screenshot_note("Couldn't take a screenshot", "The screen couldn't be read.", None);
+            self.screenshot_note(
+                "Couldn't take a screenshot",
+                "The screen couldn't be read.",
+                None,
+            );
             return;
         };
         if region {
@@ -188,7 +201,11 @@ impl Ferrite {
                 );
                 let r: Rectangle<i32, Logical> = Rectangle::new(
                     (r.loc.x.clamp(0, s.w - 1), r.loc.y.clamp(0, s.h - 1)).into(),
-                    (r.size.w.min(s.w - r.loc.x.clamp(0, s.w - 1)), r.size.h.min(s.h - r.loc.y.clamp(0, s.h - 1))).into(),
+                    (
+                        r.size.w.min(s.w - r.loc.x.clamp(0, s.w - 1)),
+                        r.size.h.min(s.h - r.loc.y.clamp(0, s.h - 1)),
+                    )
+                        .into(),
                 );
                 let px = crop(&s.pixels, s.w, r);
                 self.save_screenshot(px, r.size.w as u32, r.size.h as u32);
@@ -199,23 +216,43 @@ impl Ferrite {
 
     fn save_screenshot(&mut self, rgba: Vec<u8>, w: u32, h: u32) {
         let Some(png) = encode_png(&rgba, w, h) else {
-            self.screenshot_note("Couldn't take a screenshot", "The picture couldn't be encoded.", None);
+            self.screenshot_note(
+                "Couldn't take a screenshot",
+                "The picture couldn't be encoded.",
+                None,
+            );
             return;
         };
         let png = Arc::new(png);
         // Onto the clipboard straight away.
-        set_data_device_selection(&self.display_handle, &self.seat, vec!["image/png".into()], Some(png.clone()));
+        set_data_device_selection(
+            &self.display_handle,
+            &self.seat,
+            vec!["image/png".into()],
+            Some(png.clone()),
+        );
         let dir = screenshots_dir();
-        let name = chrono::Local::now().format("Screenshot %Y-%m-%d %H-%M-%S.png").to_string();
+        let name = chrono::Local::now()
+            .format("Screenshot %Y-%m-%d %H-%M-%S.png")
+            .to_string();
         let path = dir.join(name);
-        let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, png.as_slice()));
+        let saved =
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, png.as_slice()));
         match saved {
             Ok(()) => {
                 let shown = path
-                    .strip_prefix(std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default())
+                    .strip_prefix(
+                        std::env::var_os("HOME")
+                            .map(PathBuf::from)
+                            .unwrap_or_default(),
+                    )
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| path.display().to_string());
-                self.screenshot_note("Screenshot taken", &format!("Saved to {shown} and copied to the clipboard."), Some(path));
+                self.screenshot_note(
+                    "Screenshot taken",
+                    &format!("Saved to {shown} and copied to the clipboard."),
+                    Some(path),
+                );
             }
             Err(e) => self.screenshot_note(
                 "Screenshot copied",
@@ -228,21 +265,46 @@ impl Ferrite {
     fn screenshot_note(&mut self, summary: &str, body: &str, open: Option<PathBuf>) {
         let mut actions = Vec::new();
         if let Some(p) = open {
-            let dir = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
-            actions.push(("default".into(), "Open".into(), NoteAction::Run(format!("ferrite-images {}", shell_quote(&p.to_string_lossy())))));
-            actions.push(("folder".into(), "Show in Files".into(), NoteAction::Run(format!("ferrite-files {}", shell_quote(&dir)))));
+            let dir = p
+                .parent()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default();
+            actions.push((
+                "default".into(),
+                "Open".into(),
+                NoteAction::Run(format!(
+                    "ferrite-images {}",
+                    shell_quote(&p.to_string_lossy())
+                )),
+            ));
+            actions.push((
+                "folder".into(),
+                "Show in Files".into(),
+                NoteAction::Run(format!("ferrite-files {}", shell_quote(&dir))),
+            ));
         }
         self.internal_note(summary, body, "camera-photo", actions, false);
     }
 
     /// Show a notification of the desktop's own. `actions` are (key,
     /// label, what to do); "default" is clicking the notification.
-    pub fn internal_note(&mut self, summary: &str, body: &str, icon: &str, actions: Vec<(String, String, NoteAction)>, critical: bool) {
+    pub fn internal_note(
+        &mut self,
+        summary: &str,
+        body: &str,
+        icon: &str,
+        actions: Vec<(String, String, NoteAction)>,
+        critical: bool,
+    ) {
         self.internal_note_id = self.internal_note_id.wrapping_add(1);
         let id = NOTE_BASE + (self.internal_note_id & 0x0FFF_FFFF);
-        let labels = actions.iter().map(|(k, l, _)| (k.clone(), l.clone())).collect();
+        let labels = actions
+            .iter()
+            .map(|(k, l, _)| (k.clone(), l.clone()))
+            .collect();
         if !actions.is_empty() {
-            self.note_actions.insert(id, actions.into_iter().map(|(k, _, a)| (k, a)).collect());
+            self.note_actions
+                .insert(id, actions.into_iter().map(|(k, _, a)| (k, a)).collect());
         }
         let note = Note {
             id,
