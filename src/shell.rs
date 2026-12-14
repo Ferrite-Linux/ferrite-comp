@@ -24,7 +24,7 @@ use crate::notify::{Closed, Note};
 use crate::wm::{self, Part, TITLEBAR, TitlebarKey};
 
 pub const PANEL_HEIGHT: i32 = 48;
-const LAUNCHER_SIZE: (i32, i32) = (440, 540);
+const LAUNCHER_SIZE: (i32, i32) = (440, 640);
 const POWER_SIZE: (i32, i32) = power_size();
 const TOAST_WIDTH: i32 = 372;
 /// Gap between popups and the screen edge or the panel.
@@ -32,10 +32,13 @@ const MARGIN: i32 = 10;
 /// Most toasts on screen at once; older ones are dismissed.
 const MAX_TOASTS: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Menu {
     Launcher,
     Power,
+    Quick,
+    Calendar,
+    Tray,
 }
 
 /// What the user asked the shell to do; carried out by the compositor.
@@ -52,6 +55,29 @@ pub enum Action {
     Unlocked,
     NoteGone(u32, Closed),
     NoteInvoked(u32, String),
+    Suspend,
+    /// A change from quick settings.
+    Sys(crate::sysstate::SysCmd),
+    Workspace(usize),
+    SetDnd(bool),
+    SetNightLight(bool),
+    /// A tray icon was clicked (true: right-click).
+    TrayClick(String, bool),
+    TrayMenuClicked(String, i32),
+    /// Right-click on a tray icon without a menu.
+    TraySecondary(String),
+    Overview,
+    /// Pin an app to (or unpin it from) the launcher's favourites.
+    TogglePin(String),
+}
+
+/// Workspaces as the panel shows them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WsInfo {
+    pub current: usize,
+    pub count: usize,
+    /// Which have windows.
+    pub occupied: Vec<bool>,
 }
 
 /// One task button's worth of window info.
@@ -66,6 +92,7 @@ pub struct Task {
 /// A piece of the shell with its own pixels and input.
 pub struct Region {
     pub rect: Rectangle<i32, Logical>,
+    scale: i32,
     pixels: Vec<u8>,
     pub buffer: MemoryRenderBuffer,
     mem: UiMemory,
@@ -75,12 +102,28 @@ pub struct Region {
     last_draw: Instant,
 }
 
+thread_local! {
+    /// Pixels per logical pixel for the shell's own drawing: the primary
+    /// display's scale, rounded up (the GPU scales down from there).
+    static SCALE: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
+}
+
+pub fn shell_scale() -> i32 {
+    SCALE.with(|c| c.get())
+}
+
+pub fn set_shell_scale(s: i32) {
+    SCALE.with(|c| c.set(s.max(1)));
+}
+
 impl Region {
-    fn new(rect: Rectangle<i32, Logical>) -> Self {
-        let (w, h) = (rect.size.w.max(1), rect.size.h.max(1));
+    pub(crate) fn new(rect: Rectangle<i32, Logical>) -> Self {
+        let k = shell_scale();
+        let (w, h) = (rect.size.w.max(1) * k, rect.size.h.max(1) * k);
         let pixels = vec![0u8; (w * h * 4) as usize];
-        let buffer = buffer_from(&pixels, w, h);
+        let buffer = buffer_from(&pixels, w, h, k);
         Self {
+            scale: k,
             rect,
             pixels,
             buffer,
@@ -132,7 +175,9 @@ impl Region {
         clear: Color,
         mut f: impl FnMut(&mut Ui, &mut Clicks),
     ) {
-        let (w, h) = (self.rect.size.w as u32, self.rect.size.h as u32);
+        let k = self.scale;
+        let (w, h) = (self.rect.size.w.max(1) as u32 * k as u32, self.rect.size.h.max(1) as u32 * k as u32);
+        ferrite_ui::canvas::set_scale(k as f32);
         let passes = if self.input.has_events() { 2 } else { 1 };
         for _ in 0..passes {
             let mut clicks = Clicks {
@@ -156,6 +201,7 @@ impl Region {
             }
             self.input.end_frame();
         }
+        ferrite_ui::canvas::set_scale(1.0);
         let pixels = &self.pixels;
         let _ = self.buffer.render().draw(|mem| {
             mem.copy_from_slice(pixels);
@@ -179,22 +225,29 @@ pub struct Clicks {
 }
 
 impl Clicks {
-    fn hovered(&self, r: Rect) -> bool {
+    pub(crate) fn hovered(&self, r: Rect) -> bool {
         self.pointer.is_some_and(|p| r.contains(p))
     }
-    fn clicked(&self, r: Rect) -> bool {
+    pub(crate) fn clicked(&self, r: Rect) -> bool {
         self.released && self.hovered(r) && self.press.is_some_and(|p| r.contains(p))
+    }
+    /// The button went down inside `r` (and may still be down).
+    pub(crate) fn pressed_in(&self, r: Rect) -> bool {
+        self.press.is_some_and(|p| r.contains(p))
+    }
+    pub(crate) fn pointer(&self) -> Option<(f32, f32)> {
+        self.pointer
     }
 }
 
 /// An all-transparent buffer, filled in later.
 pub fn blank_buffer(w: i32, h: i32) -> MemoryRenderBuffer {
-    buffer_from(&vec![0u8; (w.max(1) * h.max(1) * 4) as usize], w.max(1), h.max(1))
+    buffer_from(&vec![0u8; (w.max(1) * h.max(1) * 4) as usize], w.max(1), h.max(1), 1)
 }
 
-fn buffer_from(pixels: &[u8], w: i32, h: i32) -> MemoryRenderBuffer {
+fn buffer_from(pixels: &[u8], w: i32, h: i32, scale: i32) -> MemoryRenderBuffer {
     // tiny-skia's RGBA bytes are DRM's ABGR8888 (little-endian).
-    MemoryRenderBuffer::from_slice(pixels, Fourcc::Abgr8888, (w, h), 1, Transform::Normal, None)
+    MemoryRenderBuffer::from_slice(pixels, Fourcc::Abgr8888, (w, h), scale, Transform::Normal, None)
 }
 
 pub struct Shell {
@@ -220,6 +273,22 @@ pub struct Shell {
     events: Vec<Action>,
     /// Shadows under windows (focused, unfocused), menus and toasts.
     pub shadows: Shadows,
+    pub status: crate::sysstate::SysStatus,
+    /// Notifications seen (or held back by do-not-disturb), newest first.
+    pub history: Vec<crate::quick::Past>,
+    dnd: bool,
+    night: bool,
+    pub osd: Option<(crate::quick::Osd, Region, Instant)>,
+    ws: WsInfo,
+    tray: Vec<crate::tray::TrayItem>,
+    tray_menu: Option<(String, Vec<crate::tray::MenuEntry>)>,
+    month_offset: i32,
+    /// Right edges (panel x) of the buttons popups open from.
+    anchors: HashMap<Menu, f32>,
+    pub favorites: Vec<String>,
+    recent: Vec<(String, String)>,
+    /// Apps a restricted account may open (empty: all).
+    pub allowed_apps: Vec<String>,
 }
 
 pub struct Shadows {
@@ -295,6 +364,19 @@ impl Shell {
             lock: None,
             events: Vec::new(),
             shadows: Shadows::new(),
+            status: Default::default(),
+            history: Vec::new(),
+            dnd: false,
+            night: false,
+            osd: None,
+            ws: WsInfo::default(),
+            tray: Vec::new(),
+            tray_menu: None,
+            month_offset: 0,
+            anchors: HashMap::new(),
+            favorites: Vec::new(),
+            recent: Vec::new(),
+            allowed_apps: Vec::new(),
         };
         shell.set_config(cfg);
         shell
@@ -302,7 +384,10 @@ impl Shell {
 
     /// Apply desktop settings (accent, wallpaper, clock).
     pub fn set_config(&mut self, cfg: &ferrite_config::Config) {
-        self.theme = Theme::with_accent(cfg.accent());
+        self.theme = crate::desktop::theme_for(cfg);
+        self.dnd = cfg.notifications.do_not_disturb;
+        self.night = cfg.night_light.enabled;
+        self.favorites = cfg.launcher.favorites.clone();
         let a = &cfg.appearance;
         self.clock_format = match (a.clock_24h, a.clock_seconds) {
             (true, false) => "%H:%M",
@@ -336,13 +421,19 @@ impl Shell {
         &mut self,
         primary: Rectangle<i32, Logical>,
         all: &[Rectangle<i32, Logical>],
+        scale: i32,
     ) {
+        let rescaled = scale != shell_scale();
+        if rescaled {
+            set_shell_scale(scale);
+            self.wallpapers.clear();
+        }
         self.primary = primary;
         let rect = Rectangle::new(
             (primary.loc.x, primary.loc.y + primary.size.h - PANEL_HEIGHT).into(),
             (primary.size.w, PANEL_HEIGHT).into(),
         );
-        if self.panel.rect != rect {
+        if self.panel.rect != rect || rescaled {
             self.panel = Region::new(rect);
             self.menu = None;
         }
@@ -354,8 +445,7 @@ impl Shell {
                     .iter()
                     .position(|(o, _)| o.size == r.size)
                     .map(|i| old.remove(i).1);
-                let buf =
-                    reuse.unwrap_or_else(|| wallpaper(r.size.w, r.size.h, &self.wallpaper_name));
+                let buf = reuse.unwrap_or_else(|| wallpaper(r.size.w, r.size.h, &self.wallpaper_name));
                 self.wallpapers.push((*r, buf));
             }
         }
@@ -452,10 +542,23 @@ impl Shell {
             },
         );
         // tiny-skia drew premultiplied; everything here is opaque, so it's the same.
-        sel.overlay = buffer_from(&pixels, w, h);
+        sel.overlay = buffer_from(&pixels, w, h, 1);
+    }
+
+    /// Keep a notification in the calendar's history without showing it.
+    pub fn remember(&mut self, note: Note) {
+        self.history.retain(|p| p.note.id != note.id);
+        self.history.insert(0, crate::quick::Past { note, when: chrono::Local::now() });
+        self.history.truncate(50);
+        if self.menu_open() == Some(Menu::Calendar)
+            && let Some((_, r)) = self.menu.as_mut()
+        {
+            r.dirty = true;
+        }
     }
 
     pub fn notify(&mut self, note: Note) {
+        self.remember(note.clone());
         if let Some(t) = self.toasts.iter_mut().find(|t| t.note.id == note.id) {
             t.until = note
                 .timeout
@@ -522,11 +625,27 @@ impl Shell {
         let (w, h) = match menu {
             Menu::Launcher => LAUNCHER_SIZE,
             Menu::Power => POWER_SIZE,
+            Menu::Quick => (crate::quick::QUICK_WIDTH, crate::quick::quick_height(&self.status)),
+            Menu::Calendar => (crate::quick::CALENDAR_WIDTH, crate::quick::calendar_height(self.history.len())),
+            Menu::Tray => (
+                crate::quick::TRAY_MENU_WIDTH,
+                crate::quick::tray_menu_height(self.tray_menu.as_ref().map(|m| m.1.as_slice()).unwrap_or(&[])),
+            ),
         };
         let x = match menu {
             Menu::Launcher => p.loc.x + MARGIN - 2,
             Menu::Power => p.loc.x + p.size.w - w - MARGIN + 2,
+            m => {
+                let right = self.anchors.get(&m).copied().unwrap_or(p.size.w as f32) as i32;
+                (p.loc.x + right - w + 4).clamp(p.loc.x + MARGIN, p.loc.x + p.size.w - w - MARGIN)
+            }
         };
+        if menu == Menu::Calendar {
+            self.month_offset = 0;
+        }
+        if menu == Menu::Launcher {
+            self.recent = recent_files();
+        }
         let h = h.min(p.loc.y - self.primary.loc.y - 2 * MARGIN).max(100);
         let rect = Rectangle::new((x, p.loc.y - MARGIN - h).into(), (w, h).into());
         let mut region = Region::new(rect);
@@ -541,6 +660,76 @@ impl Shell {
 
     pub fn close_menu(&mut self) {
         if self.menu.take().is_some() {
+            self.panel.dirty = true;
+        }
+    }
+
+    pub fn set_status(&mut self, s: crate::sysstate::SysStatus) {
+        if s != self.status {
+            self.status = s;
+            self.panel.dirty = true;
+            if matches!(self.menu_open(), Some(Menu::Quick)) {
+                let h = crate::quick::quick_height(&self.status);
+                if let Some((_, r)) = self.menu.as_ref()
+                    && r.rect.size.h != h
+                {
+                    self.open_menu(Menu::Quick);
+                }
+                if let Some((_, r)) = self.menu.as_mut() {
+                    r.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Show the volume/brightness indicator for a moment.
+    pub fn show_osd(&mut self, osd: crate::quick::Osd) {
+        let (w, h) = crate::quick::OSD_SIZE;
+        let rect = Rectangle::new(
+            (
+                self.primary.loc.x + (self.primary.size.w - w) / 2,
+                self.primary.loc.y + self.primary.size.h - PANEL_HEIGHT - h - 40,
+            )
+                .into(),
+            (w, h).into(),
+        );
+        let until = Instant::now() + Duration::from_millis(1600);
+        match self.osd.as_mut() {
+            Some((o, r, u)) if r.rect == rect => {
+                if *o != osd {
+                    *o = osd;
+                    r.dirty = true;
+                }
+                *u = until;
+            }
+            _ => self.osd = Some((osd, Region::new(rect), until)),
+        }
+    }
+
+    pub fn set_tray(&mut self, items: Vec<crate::tray::TrayItem>) {
+        self.tray = items;
+        self.panel.dirty = true;
+    }
+
+    pub fn show_tray_menu(&mut self, id: String, entries: Vec<crate::tray::MenuEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        self.tray_menu = Some((id, entries));
+        self.open_menu(Menu::Tray);
+        self.panel.dirty = true;
+    }
+
+    /// A right-click on the shell (tray icons use it).
+    pub fn secondary(&mut self, p: Point<f64, Logical>) {
+        self.pointer(Some(p));
+        if let Some((_, r)) = self.menu.as_mut()
+            && r.contains(p)
+        {
+            r.input.secondary = true;
+            r.dirty = true;
+        } else if self.panel.contains(p) {
+            self.panel.input.secondary = true;
             self.panel.dirty = true;
         }
     }
@@ -657,6 +846,10 @@ impl Shell {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        if self.osd.as_ref().is_some_and(|(_, _, until)| Instant::now() >= *until) {
+            self.osd = None;
+            redraw = true;
+        }
         // Carets and spinners.
         if let Some(l) = self.lock.as_mut() {
             if l.region.wants_frame() {
@@ -676,7 +869,11 @@ impl Shell {
     }
 
     /// Redraw whatever changed. Returns what the user clicked.
-    pub fn update(&mut self, tasks: Vec<Task>) -> Vec<Action> {
+    pub fn update(&mut self, tasks: Vec<Task>, ws: WsInfo) -> Vec<Action> {
+        if ws != self.ws {
+            self.ws = ws;
+            self.panel.dirty = true;
+        }
         let mut actions = std::mem::take(&mut self.events);
         if let Some(lock) = self.lock.as_mut() {
             let LockScreen {
@@ -741,8 +938,25 @@ impl Shell {
             icons,
             toasts,
             clock,
+            status,
+            history,
+            dnd,
+            night,
+            osd,
+            ws,
+            tray,
+            tray_menu,
+            month_offset,
+            anchors,
+            favorites,
+            allowed_apps,
+            recent,
             ..
         } = self;
+        let tray_icons: Vec<Option<Arc<Image>>> = tray
+            .iter()
+            .map(|t| t.pixmap.clone().or_else(|| icon(icons, &t.icon_name, 20)))
+            .collect();
         let task_icons: Vec<Option<Arc<Image>>> = tasks
             .iter()
             .map(|t| icon(icons, &apps::icon_for_app_id(apps, &t.app_id), 20))
@@ -761,10 +975,19 @@ impl Shell {
                     icons,
                     query,
                     selected,
+                    favorites,
+                    allowed_apps,
+                    recent,
                     &mut actions,
                     &mut toggle,
                 ),
                 Menu::Power => draw_power(ui, clicks, &mut actions, &mut toggle),
+                Menu::Quick => crate::quick::draw_quick(ui, clicks, status, *dnd, *night, &mut actions, &mut toggle),
+                Menu::Calendar => crate::quick::draw_calendar(ui, clicks, history, month_offset, *dnd, &mut actions, &mut toggle),
+                Menu::Tray => {
+                    let (id, entries) = tray_menu.clone().unwrap_or_default();
+                    crate::quick::draw_tray_menu(ui, clicks, &id, &entries, &mut actions, &mut toggle)
+                }
             });
         }
         if panel.dirty {
@@ -778,10 +1001,17 @@ impl Shell {
                     &task_icons,
                     clock,
                     open,
+                    &mut PanelStatus { status: &*status, ws: &*ws, tray: &*tray, tray_icons: &tray_icons, anchors: &mut *anchors },
                     &mut actions,
                     &mut toggle,
                 )
             });
+        }
+        if let Some((o, region, _)) = osd.as_mut()
+            && region.dirty
+        {
+            let o = o.clone();
+            region.draw(text, theme, theme.bg.with_alpha(0), |ui, _| crate::quick::draw_osd(ui, &o));
         }
         for t in toasts.iter_mut().filter(|t| t.region.dirty) {
             let name = if t.note.icon.is_empty() {
@@ -821,6 +1051,8 @@ impl Shell {
                     | Action::LogOut
                     | Action::Restart
                     | Action::PowerOff
+                    | Action::Suspend
+                    | Action::Overview
             )
         }) {
             self.close_menu();
@@ -830,8 +1062,10 @@ impl Shell {
 
     /// Render a window's titlebar (cached in its state while nothing changed).
     pub fn titlebar(&mut self, key: TitlebarKey) -> MemoryRenderBuffer {
-        let (w, h) = (key.width.max(1), TITLEBAR);
+        let k = shell_scale();
+        let (w, h) = (key.width.max(1) * k, TITLEBAR * k);
         let mut pixels = vec![0u8; (w * h * 4) as usize];
+        ferrite_ui::canvas::set_scale(k as f32);
         let t = self.theme.clone();
         let input = Input::default();
         let mut mem = UiMemory::default();
@@ -848,11 +1082,32 @@ impl Shell {
             Color::hex(0).with_alpha(0),
             |ui| draw_titlebar(ui, &key, img.as_ref()),
         );
-        buffer_from(&pixels, w, h)
+        ferrite_ui::canvas::set_scale(1.0);
+        buffer_from(&pixels, w, h, k)
     }
 }
 
 // ---------- drawing ----------
+
+/// What the panel shows besides tasks.
+pub struct PanelStatus<'a> {
+    pub status: &'a crate::sysstate::SysStatus,
+    pub ws: &'a WsInfo,
+    pub tray: &'a [crate::tray::TrayItem],
+    pub tray_icons: &'a [Option<Arc<Image>>],
+    pub anchors: &'a mut HashMap<Menu, f32>,
+}
+
+/// A panel button: highlighted when its menu is open or hovered.
+fn panel_button(ui: &mut Ui, clicks: &Clicks, r: Rect, lit: bool) -> bool {
+    let t = ui.theme.clone();
+    if lit {
+        ui.fill(r, radius::M, t.accent_subtle);
+    } else if clicks.hovered(r) {
+        ui.fill(r, radius::M, t.surface_hover);
+    }
+    clicks.clicked(r)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn draw_panel(
@@ -862,6 +1117,7 @@ fn draw_panel(
     task_icons: &[Option<Arc<Image>>],
     time: &str,
     open: Option<Menu>,
+    ps: &mut PanelStatus,
     actions: &mut Vec<Action>,
     toggle: &mut Option<Option<Menu>>,
 ) {
@@ -874,63 +1130,157 @@ fn draw_panel(
     // Launcher button
     let lb = Rect::new(space::S, by, 44.0, size::CONTROL);
     let lit = open == Some(Menu::Launcher);
-    if lit {
-        ui.fill(lb, radius::M, t.accent_subtle);
-    } else if clicks.hovered(lb) {
-        ui.fill(lb, radius::M, t.surface_hover);
-    }
+    panel_button(ui, clicks, lb, lit);
     ui.logo(lb.x + lb.w / 2.0, lb.y + lb.h / 2.0, 22.0);
     if clicks.clicked(lb) {
         *toggle = Some(Some(Menu::Launcher));
     }
+    let mut x0 = lb.right() + space::XS;
+
+    // Workspaces: one dot each, the current one long.
+    if ps.ws.count > 1 {
+        let mut wx = x0 + space::XS;
+        let mut rects = Vec::new();
+        for i in 0..ps.ws.count {
+            let cur = i == ps.ws.current;
+            let ww = if cur { 22.0 } else { 8.0 };
+            rects.push((i, Rect::new(wx, h / 2.0 - 4.0, ww, 8.0)));
+            wx += ww + 6.0;
+        }
+        let area = Rect::new(x0, by, wx - x0 + space::XS, size::CONTROL);
+        if clicks.hovered(area) {
+            ui.fill(area, radius::M, t.surface_hover);
+        }
+        for (i, r) in &rects {
+            let cur = *i == ps.ws.current;
+            let used = ps.ws.occupied.get(*i).copied().unwrap_or(false);
+            let c = if cur { t.accent } else if used { t.text_dim } else { t.text_faint.with_alpha(110) };
+            ui.fill(*r, 4.0, c);
+            let hit = Rect::new(r.x - 3.0, by, r.w + 6.0, size::CONTROL);
+            if clicks.clicked(hit) {
+                actions.push(Action::Workspace(*i));
+                *toggle = Some(None);
+            }
+        }
+        x0 = area.right() + space::XS;
+    }
+    // All windows side by side.
+    let ob = Rect::new(x0, by, 40.0, size::CONTROL);
+    if panel_button(ui, clicks, ob, false) {
+        actions.push(Action::Overview);
+        *toggle = Some(None);
+    }
+    ui.glyph(Glyph::Grid, ob.center(18.0, 18.0), t.text_dim);
+    x0 = ob.right() + space::XS;
     ui.fill(
-        Rect::new(lb.right() + space::S, by + 8.0, 1.0, size::CONTROL - 16.0),
+        Rect::new(x0 + space::XS, by + 8.0, 1.0, size::CONTROL - 16.0),
         0.0,
         t.separator,
     );
+    let x0 = x0 + space::M;
 
-    // Power button and clock on the right
+    // Right side, right to left: power, clock, status, tray.
     let pb = Rect::new(w - space::S - 40.0, by, 40.0, size::CONTROL);
     let plit = open == Some(Menu::Power);
-    if plit {
-        ui.fill(pb, radius::M, t.accent_subtle);
-    } else if clicks.hovered(pb) {
-        ui.fill(pb, radius::M, t.surface_hover);
-    }
-    ui.glyph(
-        Glyph::Power,
-        pb.center(18.0, 18.0),
-        if plit { t.accent } else { t.text },
-    );
-    if clicks.clicked(pb) {
+    if panel_button(ui, clicks, pb, plit) {
         *toggle = Some(Some(Menu::Power));
     }
+    ui.glyph(Glyph::Power, pb.center(18.0, 18.0), if plit { t.accent } else { t.text });
+
     let now = chrono::Local::now();
     let date = now.format("%a %-d %b").to_string();
     let (tw, _) = ui.measure(time, text::BODY, FontWeight::Medium);
     let (dw, _) = ui.measure(&date, text::CAPTION, FontWeight::Regular);
-    let cw = tw.max(dw);
-    let right = pb.x - space::M;
-    ui.draw_text(
-        time,
-        right - cw + (cw - tw) / 2.0,
-        6.0,
-        text::BODY,
-        FontWeight::Medium,
-        t.text,
-    );
-    ui.draw_text(
-        &date,
-        right - cw + (cw - dw) / 2.0,
-        26.0,
-        text::CAPTION,
-        FontWeight::Regular,
-        t.text_dim,
-    );
-    let clock_left = right - cw - space::L;
+    let cw = tw.max(dw) + 2.0 * space::M;
+    let cb = Rect::new(pb.x - space::XS - cw, by, cw, size::CONTROL);
+    if panel_button(ui, clicks, cb, open == Some(Menu::Calendar)) {
+        *toggle = Some(Some(Menu::Calendar));
+    }
+    ps.anchors.insert(Menu::Calendar, cb.right());
+    ui.draw_text(time, cb.x + (cw - tw) / 2.0, 6.0, text::BODY, FontWeight::Medium, t.text);
+    ui.draw_text(&date, cb.x + (cw - dw) / 2.0, 26.0, text::CAPTION, FontWeight::Regular, t.text_dim);
+
+    // Status: network, VPN, Bluetooth, volume, battery.
+    let s = ps.status;
+    let mut glyphs: Vec<(Glyph, Color)> = Vec::new();
+    let n = &s.net;
+    let dim = t.text_dim;
+    match n.kind.as_str() {
+        "ethernet" => glyphs.push((Glyph::Ethernet, t.text)),
+        "wifi" => glyphs.push((Glyph::Wifi, if n.signal >= 40 { t.text } else { dim })),
+        _ if n.has_wifi && !n.wifi_enabled => glyphs.push((Glyph::WifiOff, dim)),
+        _ => glyphs.push((Glyph::WifiOff, t.text_faint)),
+    }
+    if n.vpn.is_some() {
+        glyphs.push((Glyph::Shield, t.text));
+    }
+    if n.hotspot {
+        glyphs.push((Glyph::Globe, t.accent));
+    }
+    if let Some((true, c)) = s.bluetooth
+        && c > 0
+    {
+        glyphs.push((Glyph::Bluetooth, t.text));
+    }
+    if s.volume.is_some() {
+        glyphs.push((crate::quick::volume_glyph(s.volume), t.text));
+    }
+    let batt = s.battery.as_ref().map(|b| (b.clone(), format!("{:.0}%", b.percent)));
+    let bat_w = batt.as_ref().map(|(_, p)| ui.measure(p, text::SMALL, FontWeight::Medium).0 + 30.0).unwrap_or(0.0);
+    let sw = glyphs.len() as f32 * 26.0 + bat_w + 2.0 * space::M - 8.0;
+    let sb = Rect::new(cb.x - space::XS - sw, by, sw, size::CONTROL);
+    if panel_button(ui, clicks, sb, open == Some(Menu::Quick)) {
+        *toggle = Some(Some(Menu::Quick));
+    }
+    ps.anchors.insert(Menu::Quick, sb.right());
+    let mut gx = sb.x + space::M;
+    for (g, c) in &glyphs {
+        ui.glyph(*g, Rect::new(gx, h / 2.0 - 9.0, 18.0, 18.0), *c);
+        gx += 26.0;
+    }
+    if let Some((b, pct)) = batt {
+        let low = b.percent <= 10.0 && !b.charging;
+        let col = if low { t.danger } else { t.text };
+        let br = Rect::new(gx, h / 2.0 - 10.0, 20.0, 20.0);
+        ui.glyph(if b.charging { Glyph::BatteryCharging } else { Glyph::Battery }, br, col);
+        if !b.charging {
+            // Level inside the outline (2.5..19.5 of 24 wide, 7..17 high).
+            let s = 20.0 / 24.0;
+            let inner = Rect::new(br.x + 4.5 * s, br.y + 9.0 * s, 13.0 * s * (b.percent / 100.0).clamp(0.08, 1.0), 6.0 * s);
+            ui.fill(inner, 1.0, col);
+        }
+        ui.draw_text(&pct, gx + 24.0, h / 2.0 - 9.0, text::SMALL, FontWeight::Medium, col);
+    }
+
+    // Tray icons.
+    let mut tx = sb.x - space::XS;
+    for (i, item) in ps.tray.iter().enumerate() {
+        let r = Rect::new(tx - 34.0, by, 34.0, size::CONTROL);
+        if r.x < x0 + 120.0 {
+            break;
+        }
+        tx = r.x;
+        let lit = open == Some(Menu::Tray) && clicks.hovered(r);
+        panel_button(ui, clicks, r, lit);
+        draw_icon(ui, ps.tray_icons.get(i).and_then(Option::as_ref), &item.title, r.center(20.0, 20.0));
+        if item.needs_attention {
+            ui.fill(Rect::new(r.right() - 9.0, r.y + 6.0, 6.0, 6.0), 3.0, t.accent);
+        }
+        if clicks.clicked(r) {
+            ps.anchors.insert(Menu::Tray, r.right());
+            actions.push(Action::TrayClick(item.id.clone(), item.item_is_menu));
+        } else if ui.input.secondary && clicks.hovered(r) {
+            ps.anchors.insert(Menu::Tray, r.right());
+            if item.has_menu {
+                actions.push(Action::TrayClick(item.id.clone(), true));
+            } else {
+                actions.push(Action::TraySecondary(item.id.clone()));
+            }
+        }
+    }
+    let clock_left = tx - space::M;
 
     // Task buttons
-    let x0 = lb.right() + space::L + 1.0;
     let avail = (clock_left - x0).max(0.0);
     if !tasks.is_empty() {
         let bw = (avail / tasks.len() as f32).min(200.0);
@@ -1004,11 +1354,16 @@ fn draw_launcher(
     icons: &mut Icons,
     query: &mut String,
     selected: &mut usize,
+    favorites: &[String],
+    allowed: &[String],
+    recent: &[(String, String)],
     actions: &mut Vec<Action>,
     toggle: &mut Option<Option<Menu>>,
 ) {
     let t = ui.theme.clone();
     popup_background(ui, radius::XL, t.border.mix(t.text, 0.06));
+    let apps: Vec<AppEntry> = apps.iter().filter(|a| allowed.is_empty() || allowed.iter().any(|x| x.trim_end_matches(".desktop") == a.id)).cloned().collect();
+    let apps = apps.as_slice();
     let full = Rect::new(0.0, 0.0, ui.width(), ui.area.h);
     let inner = full.shrink(space::M);
     let input = ui.input.clone();
@@ -1044,6 +1399,50 @@ fn draw_launcher(
                 }
                 Key::Escape => *toggle = Some(None),
                 _ => {}
+            }
+        }
+        if q.is_empty() {
+            // Favourites: a row of icons. Right-click any app to pin or unpin it.
+            let favs: Vec<&AppEntry> = favorites.iter().filter_map(|f| apps.iter().find(|a| &a.id == f)).collect();
+            let lr = ui.allocate(18.0);
+            ui.draw_text("Favourites", lr.x + space::S, lr.y, text::CAPTION, FontWeight::Semibold, t.text_dim);
+            ui.space(space::XS);
+            let row = ui.allocate(72.0);
+            if favs.is_empty() {
+                ui.text_in("Right-click an app to add it here.", row.shrink(space::S), text::SMALL, FontWeight::Regular, t.text_faint, false);
+            }
+            let cw = row.w / 6.0;
+            for (i, app) in favs.iter().take(6).enumerate() {
+                let r = Rect::new(row.x + i as f32 * cw, row.y, cw, row.h);
+                if clicks.hovered(r) {
+                    ui.fill(r.shrink(2.0), radius::M, t.surface_hover);
+                }
+                let img = icon(icons, &app.icon, 64);
+                draw_icon(ui, img.as_ref(), &app.name, Rect::new(r.x + (r.w - 36.0) / 2.0, r.y + 6.0, 36.0, 36.0));
+                ui.text_center(&app.name, Rect::new(r.x + 2.0, r.y + 46.0, r.w - 4.0, 20.0), text::CAPTION, FontWeight::Regular, t.text_dim);
+                if clicks.clicked(r) {
+                    actions.push(Action::Launch(app.command()));
+                } else if input.secondary && clicks.hovered(r) {
+                    actions.push(Action::TogglePin(app.id.clone()));
+                }
+            }
+            ui.space(space::S);
+            if !recent.is_empty() {
+                let lr = ui.allocate(18.0);
+                ui.draw_text("Recent files", lr.x + space::S, lr.y, text::CAPTION, FontWeight::Semibold, t.text_dim);
+                ui.space(space::XS);
+                for (name, path) in recent.iter().take(3) {
+                    let r = ui.allocate(32.0);
+                    if clicks.hovered(r) {
+                        ui.fill(r, radius::M, t.surface_hover);
+                    }
+                    ui.glyph(crate::shell::file_glyph(name), Rect::new(r.x + space::S + 4.0, r.y + 7.0, 18.0, 18.0), t.text_dim);
+                    ui.text_in(name, Rect::new(r.x + 40.0, r.y, r.w - 48.0, r.h), text::SMALL, FontWeight::Regular, t.text, false);
+                    if clicks.clicked(r) {
+                        actions.push(Action::Launch(format!("xdg-open {}", crate::screenshot::shell_quote(path))));
+                    }
+                }
+                ui.space(space::S);
             }
         }
         let label = if q.is_empty() { "All apps" } else { "Results" };
@@ -1109,25 +1508,89 @@ fn draw_launcher(
                     false,
                 );
             }
+            if favorites.contains(&app.id) {
+                ui.glyph(Glyph::Star, Rect::new(r.right() - 26.0, r.y + 18.0, 14.0, 14.0), t.text_faint);
+            }
             if clicks.clicked(r) {
                 actions.push(Action::Launch(app.command()));
+            } else if input.secondary && hovered {
+                actions.push(Action::TogglePin(app.id.clone()));
             }
         }
     });
 }
 
+/// An icon for a file by its extension.
+pub fn file_glyph(name: &str) -> Glyph {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" => Glyph::Image,
+        "mp3" | "flac" | "ogg" | "wav" | "opus" | "m4a" => Glyph::Music,
+        "mp4" | "mkv" | "webm" | "mov" | "avi" => Glyph::Video,
+        "zip" | "tar" | "gz" | "xz" | "zst" | "7z" => Glyph::Archive,
+        "pdf" | "txt" | "md" | "rs" | "toml" | "json" | "odt" | "docx" => Glyph::FileText,
+        _ => Glyph::File,
+    }
+}
+
+/// The newest files from ~/.local/share/recently-used.xbel: (name, path).
+pub fn recent_files() -> Vec<(String, String)> {
+    let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
+    let path = std::path::Path::new(&home).join(".local/share/recently-used.xbel");
+    let Ok(xml) = std::fs::read_to_string(path) else { return Vec::new() };
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for chunk in xml.split("<bookmark ").skip(1) {
+        let attr = |k: &str| {
+            let key = format!("{k}=\"");
+            chunk.find(&key).and_then(|i| chunk[i + key.len()..].split('"').next()).map(str::to_string)
+        };
+        let Some(href) = attr("href") else { continue };
+        let Some(p) = href.strip_prefix("file://") else { continue };
+        let p = percent_decode(p);
+        if !std::path::Path::new(&p).is_file() {
+            continue;
+        }
+        let when = attr("modified").or_else(|| attr("visited")).unwrap_or_default();
+        let name = p.rsplit('/').next().unwrap_or(&p).to_string();
+        out.push((when, name, p));
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.dedup_by(|a, b| a.2 == b.2);
+    out.into_iter().take(8).map(|(_, n, p)| (n, p)).collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Power menu entries: (label, icon, destructive).
-const POWER_ITEMS: [(&str, Glyph, bool); 5] = [
+const POWER_ITEMS: [(&str, Glyph, bool); 6] = [
     ("Settings", Glyph::Gear, false),
     ("Lock", Glyph::Lock, false),
     ("Log out", Glyph::LogOut, false),
+    ("Suspend", Glyph::Moon, false),
     ("Restart", Glyph::Restart, false),
     ("Shut down", Glyph::Power, true),
 ];
 
 /// The power menu's size for its items (one separator before Restart).
 pub const fn power_size() -> (i32, i32) {
-    (220, 2 * 6 + 5 * 36 + 9)
+    (220, 2 * 6 + 6 * 36 + 9)
 }
 
 fn draw_power(
@@ -1141,7 +1604,7 @@ fn draw_power(
     let w = ui.width();
     let mut y = 6.0;
     for (i, (label, glyph, danger)) in POWER_ITEMS.into_iter().enumerate() {
-        if i == 3 {
+        if i == 4 {
             ui.fill(
                 Rect::new(space::M, y + 4.0, w - 2.0 * space::M, 1.0),
                 0.0,
@@ -1179,7 +1642,8 @@ fn draw_power(
                 0 => Action::Launch("ferrite-settings".into()),
                 1 => Action::Lock,
                 2 => Action::LogOut,
-                3 => Action::Restart,
+                3 => Action::Suspend,
+                4 => Action::Restart,
                 _ => Action::PowerOff,
             });
         }
@@ -1297,8 +1761,9 @@ fn fit(ui: &mut Ui, text: &str, max: f32, size: f32, weight: FontWeight) -> Stri
 
 /// A wallpaper: a built-in one by name, or a PNG file, scaled to cover.
 fn wallpaper(w: i32, h: i32, name: &str) -> MemoryRenderBuffer {
-    let pix = wallpaper_pixmap(w, h, name);
-    buffer_from(pix.data(), w, h)
+    let k = shell_scale();
+    let pix = wallpaper_pixmap(w * k, h * k, name);
+    buffer_from(pix.data(), w * k, h * k, k)
 }
 
 fn wallpaper_pixmap(w: i32, h: i32, name: &str) -> tiny_skia::Pixmap {
@@ -1372,7 +1837,7 @@ impl ShadowTex {
             Color::hex(0xffffff).with_alpha(20),
         );
         Self {
-            buffer: buffer_from(pix.data(), side, side),
+            buffer: buffer_from(pix.data(), side, side, 1),
             pad,
             corner,
         }
@@ -1809,6 +2274,9 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
         })
         .collect();
     let clock = shell.clock.clone();
+    let status = demo_status();
+    let ws = WsInfo { current: 0, count: 4, occupied: vec![true, true, false, false] };
+    let mut anchors = HashMap::new();
     let mut panel = piece(&mut shell.text, &theme, w, PANEL_HEIGHT, &none, |ui, c| {
         ui.fill(
             Rect::new(0.0, 0.0, w as f32, PANEL_HEIGHT as f32),
@@ -1822,6 +2290,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
             &task_icons,
             &clock,
             Some(Menu::Launcher),
+            &mut PanelStatus { status: &status, ws: &ws, tray: &[], tray_icons: &[], anchors: &mut anchors },
             &mut Vec::new(),
             &mut None,
         )
@@ -1889,6 +2358,13 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
             icons,
             &mut query,
             &mut selected,
+            &["files".to_string(), "firefox".to_string(), "text editor".to_string(), "settings".to_string(), "alacritty".to_string()],
+            &[],
+            &[
+                ("Holiday plan.odt".to_string(), String::new()),
+                ("Screenshot 2026-12-13 14-02-11.png".to_string(), String::new()),
+                ("budget.csv".to_string(), String::new()),
+            ],
             &mut Vec::new(),
             &mut None,
         )
@@ -1914,6 +2390,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
             &task_icons,
             &clock,
             Some(Menu::Power),
+            &mut PanelStatus { status: &status, ws: &ws, tray: &[], tray_icons: &[], anchors: &mut anchors },
             &mut Vec::new(),
             &mut None,
         )
@@ -1953,5 +2430,92 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
         )
     });
     save(&lock, "lock.png")?;
+
+    // Quick settings, the calendar and the volume indicator.
+    for (menu, name) in [(Menu::Quick, "quick.png"), (Menu::Calendar, "calendar.png")] {
+        let mut pix = desk.clone();
+        let mut anchors = HashMap::new();
+        let panel = piece(&mut shell.text, &theme, w, PANEL_HEIGHT, &none, |ui, c| {
+            ui.fill(Rect::new(0.0, 0.0, w as f32, PANEL_HEIGHT as f32), 0.0, ui.theme.chrome);
+            draw_panel(
+                ui,
+                c,
+                &tasks,
+                &task_icons,
+                &clock,
+                Some(menu),
+                &mut PanelStatus { status: &status, ws: &ws, tray: &[], tray_icons: &[], anchors: &mut anchors },
+                &mut Vec::new(),
+                &mut None,
+            )
+        });
+        blit(&mut pix, &panel, 0.0, (h - PANEL_HEIGHT) as f32);
+        let mut history: Vec<crate::quick::Past> = vec![
+            crate::quick::Past {
+                note: Note { id: 1, app: "Updates".into(), icon: String::new(), summary: "Updates are ready".into(), body: "Restart to start using Ferrite 0.2.".into(), actions: vec![], timeout: None, critical: false },
+                when: chrono::Local::now() - chrono::Duration::minutes(4),
+            },
+            crate::quick::Past {
+                note: Note { id: 2, app: "Ferrite".into(), icon: String::new(), summary: "KINGSTON".into(), body: "This drive is ready to use.".into(), actions: vec![], timeout: None, critical: false },
+                when: chrono::Local::now() - chrono::Duration::minutes(38),
+            },
+        ];
+        let (mw, mh) = match menu {
+            Menu::Quick => (crate::quick::QUICK_WIDTH, crate::quick::quick_height(&status)),
+            _ => (crate::quick::CALENDAR_WIDTH, crate::quick::calendar_height(history.len())),
+        };
+        let right = anchors.get(&menu).copied().unwrap_or(w as f32) as i32;
+        let mx = (right - mw + 4).clamp(MARGIN, w - mw - MARGIN) as f32;
+        let my = (h - PANEL_HEIGHT - MARGIN - mh) as f32;
+        canvas::shadow(&mut pix.as_mut(), Rect::new(mx, my, mw as f32, mh as f32), radius::XL, elevation::HIGH);
+        let hover = Input { pointer: Some((90.0, 200.0)), ..Input::default() };
+        let mut offset = 0;
+        let popup = piece(&mut shell.text, &theme, mw, mh, &hover, |ui, c| match menu {
+            Menu::Quick => crate::quick::draw_quick(ui, c, &status, false, true, &mut Vec::new(), &mut None),
+            _ => crate::quick::draw_calendar(ui, c, &mut history, &mut offset, false, &mut Vec::new(), &mut None),
+        });
+        blit(&mut pix, &popup, mx, my);
+        if menu == Menu::Quick {
+            let (ow, oh) = crate::quick::OSD_SIZE;
+            let osd = piece(&mut shell.text, &theme, ow, oh, &none, |ui, _| {
+                crate::quick::draw_osd(ui, &crate::quick::Osd { glyph: Glyph::Volume, level: Some(0.6), label: String::new() })
+            });
+            blit(&mut pix, &osd, ((w - ow) / 2) as f32, (h - PANEL_HEIGHT - oh - 40) as f32);
+        }
+        save(&pix, name)?;
+    }
     Ok(())
+}
+
+/// Plausible laptop status for the screenshots.
+fn demo_status() -> crate::sysstate::SysStatus {
+    crate::sysstate::SysStatus {
+        volume: Some((0.6, false)),
+        output_name: "Speakers".into(),
+        mic_muted: false,
+        brightness: Some(0.8),
+        battery: Some(ferrite_sys::power::Battery { percent: 72.0, charging: false, full: false, minutes: Some(190) }),
+        on_ac: false,
+        net: ferrite_sys::net::Status {
+            wifi_enabled: true,
+            has_wifi: true,
+            kind: "wifi".into(),
+            name: "Home".into(),
+            signal: 78,
+            ..Default::default()
+        },
+        bluetooth: Some((true, 1)),
+        profile: Some(("balanced".into(), vec!["power-saver".into(), "balanced".into(), "performance".into()])),
+    }
+}
+
+impl Shell {
+    /// The commands of these apps (desktop file ids, with or without ".desktop").
+    pub fn app_commands(&self, ids: &[String]) -> Vec<String> {
+        self.apps
+            .iter()
+            .filter(|a| ids.iter().any(|i| i.trim_end_matches(".desktop") == a.id))
+            .map(|a| a.command())
+            .collect()
+    }
 }

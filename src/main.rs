@@ -14,13 +14,19 @@ mod apps;
 mod desktop;
 mod handlers;
 mod input;
+mod keys;
 mod notify;
 mod pam;
+mod quick;
 mod screenshot;
 mod shell;
+mod speech;
 mod state;
+mod sysstate;
+mod tray;
 mod udev;
 mod wm;
+mod workspaces;
 mod xwayland;
 
 use std::os::unix::process::CommandExt;
@@ -57,6 +63,31 @@ pub fn spawn(cmd: &str) {
         }
         Err(e) => tracing::warn!("could not start {cmd}: {e}"),
     }
+}
+
+/// KEY=VALUE lines from ~/.config/environment.d/*.conf.
+fn user_environment() -> Vec<(String, String)> {
+    let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
+    let dir = std::path::Path::new(&home).join(".config/environment.d");
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "conf")).collect();
+    files.sort();
+    let mut out = Vec::new();
+    for f in files {
+        for line in std::fs::read_to_string(f).unwrap_or_default().lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=')
+                && !k.trim().is_empty()
+                && k.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                out.push((k.trim().to_string(), v.trim().trim_matches('"').to_string()));
+            }
+        }
+    }
+    out
 }
 
 fn main() {
@@ -114,11 +145,19 @@ fn main() {
             std::env::set_var("QT_QPA_PLATFORM", "wayland;xcb");
             std::env::set_var("SDL_VIDEODRIVER", "wayland");
             std::env::set_var("_JAVA_AWT_WM_NONREPARENTING", "1");
+            // Proxy settings (Settings → Network) for the apps we start.
+            for (k, v) in user_environment() {
+                std::env::set_var(k, v);
+            }
         }
     }
     if desktop {
         xwayland::start(&mut state);
         notify::start(&mut state);
+        sysstate::start(&mut state);
+        tray::start(&mut state);
+        state.load_restrictions();
+        state.tick_night_light();
         // Let D-Bus activated and systemd --user services find the display.
         spawn(
             "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \

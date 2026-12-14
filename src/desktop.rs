@@ -24,6 +24,14 @@ impl Ferrite {
                 self.apply_config(ferrite_config::Config::load());
             }
         }
+        if self.last_config_check.elapsed() < Duration::from_millis(20) {
+            // Once a second: schedules and limits.
+            self.tick_night_light();
+            self.tick_restrictions();
+        }
+        if self.overview.is_some() || self.windows.iter().any(|w| crate::wm::win_state(w).borrow().opened.is_some()) {
+            self.needs_redraw = true;
+        }
         let idle = self.config.lock.idle_minutes;
         if idle > 0
             && !self.locked()
@@ -34,9 +42,31 @@ impl Ferrite {
         }
     }
 
-    fn apply_config(&mut self, cfg: ferrite_config::Config) {
+    pub fn apply_config(&mut self, cfg: ferrite_config::Config) {
         tracing::info!("settings changed");
         let old = std::mem::replace(&mut self.config, cfg);
+        self.bindings = crate::keys::bindings(&self.config);
+        if old.night_light != self.config.night_light {
+            self.tick_night_light();
+        }
+        if !self.config.accessibility.sticky_keys && old.accessibility.sticky_keys {
+            self.sticky = Default::default();
+        }
+        if self.workspace >= self.workspace_count() {
+            self.switch_workspace(self.workspace_count() - 1);
+        }
+        // Windows on workspaces that no longer exist move to the last one.
+        let last = self.workspace_count() - 1;
+        for w in self.windows.clone() {
+            if self.window_workspace(&w) > last {
+                self.move_to_workspace(&w, last);
+            }
+        }
+        if old.accessibility.cursor_size != self.config.accessibility.cursor_size
+            && let Some(udev) = self.udev.as_mut()
+        {
+            udev.set_accent(self.config.accent(), self.config.accessibility.cursor_size);
+        }
         if let Some(shell) = self.shell.as_mut() {
             shell.set_config(&self.config);
         }
@@ -44,7 +74,7 @@ impl Ferrite {
         if old.accent() != self.config.accent()
             && let Some(udev) = self.udev.as_mut()
         {
-            udev.set_accent(self.config.accent());
+            udev.set_accent(self.config.accent(), self.config.accessibility.cursor_size);
         }
         let i = self.config.input.clone();
         if (old.input.keyboard_layout != i.keyboard_layout
@@ -70,7 +100,10 @@ impl Ferrite {
         if old.displays != self.config.displays {
             self.configure_outputs();
         }
-        // Titlebars are drawn with the theme: redraw them.
+        // Titlebars are drawn with the theme: redraw them (all workspaces).
+        for w in &self.windows {
+            crate::wm::win_state(w).borrow_mut().titlebar = None;
+        }
         for w in self.space.elements() {
             crate::wm::win_state(w).borrow_mut().titlebar = None;
         }
@@ -117,11 +150,16 @@ impl Ferrite {
     pub fn on_bus_event(&mut self, event: BusEvent) {
         match event {
             BusEvent::Notify(note) => {
-                if self.config.notifications.do_not_disturb && !note.critical {
-                    return;
+                if self.config.accessibility.screen_reader {
+                    crate::speech::say(&format!("{}. {}", note.summary, note.body), false);
                 }
                 if let Some(shell) = self.shell.as_mut() {
-                    shell.notify(note);
+                    if self.config.notifications.do_not_disturb && !note.critical {
+                        // Not shown, but kept in the list under the clock.
+                        shell.remember(note);
+                    } else {
+                        shell.notify(note);
+                    }
                 }
             }
             BusEvent::Close(id) => {
@@ -135,4 +173,10 @@ impl Ferrite {
         }
         self.needs_redraw = true;
     }
+}
+
+/// The shell's theme for the settings (accent, high contrast, large text).
+pub fn theme_for(cfg: &ferrite_config::Config) -> ferrite_ui::Theme {
+    let a = &cfg.accessibility;
+    ferrite_ui::Theme::for_settings(cfg.accent(), a.high_contrast, a.large_text)
 }

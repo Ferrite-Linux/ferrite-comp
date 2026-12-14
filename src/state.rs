@@ -64,6 +64,9 @@ pub struct Ferrite {
     pub seat_state: SeatState<Ferrite>,
     pub data_device_state: DataDeviceState,
     pub xwayland_shell_state: XWaylandShellState,
+    pub fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
+    pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
+    pub shortcuts_inhibit_state: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
     pub seat: Seat<Self>,
 
     /// X11 apps (desktop only): the window manager once Xwayland is up.
@@ -109,8 +112,31 @@ pub struct Ferrite {
     pub shot: crate::screenshot::Shot,
     /// Counter for the compositor's own notifications.
     pub internal_note_id: u32,
-    /// Files our own notifications open when clicked.
-    pub note_files: std::collections::HashMap<u32, std::path::PathBuf>,
+    /// What clicking our own notifications does, by id and action key.
+    pub note_actions: std::collections::HashMap<u32, Vec<(String, crate::screenshot::NoteAction)>>,
+    /// Sound, network, battery… (status thread) and changes to them.
+    pub sys: Option<crate::sysstate::Sys>,
+    /// Background apps' tray icons.
+    pub tray: Option<crate::tray::Tray>,
+    pub watch: crate::sysstate::Watch,
+    /// Keyboard shortcuts from the settings.
+    pub bindings: Vec<(String, crate::keys::Binding)>,
+    pub sticky: crate::keys::Sticky,
+    /// Sticky modifiers to apply after the key in hand.
+    pub sticky_apply: Option<crate::keys::Mods>,
+    /// The workspace shown (0-based).
+    pub workspace: usize,
+    /// The window last focused on each workspace.
+    pub ws_focus: Vec<Option<Window>>,
+    pub overview: Option<crate::workspaces::Overview>,
+    /// Where a dragged window would snap to.
+    pub snap_preview: Option<Rectangle<i32, Logical>>,
+    /// Night light as applied: the temperature, or None when off.
+    pub night_applied: Option<u32>,
+    /// Night light couldn't use the display's colour tables: tint instead.
+    pub night_overlay: Option<u32>,
+    /// What an administrator allows this account.
+    pub restrictions: Option<ferrite_sys::accounts::Restrictions>,
 }
 
 impl Ferrite {
@@ -138,6 +164,10 @@ impl Ferrite {
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         let config = ferrite_config::Config::load();
+        let bindings = crate::keys::bindings(&config);
+        let fractional_scale_state = smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
+        let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
+        let shortcuts_inhibit_state = smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
         let xkb = XkbConfig {
@@ -171,6 +201,9 @@ impl Ferrite {
             seat_state,
             data_device_state,
             xwayland_shell_state,
+            fractional_scale_state,
+            viewporter_state,
+            shortcuts_inhibit_state,
             seat,
             xwm: None,
             x11_overrides: Vec::new(),
@@ -193,7 +226,20 @@ impl Ferrite {
             last_titlebar_click: None,
             shot: Default::default(),
             internal_note_id: 0,
-            note_files: Default::default(),
+            note_actions: Default::default(),
+            sys: None,
+            tray: None,
+            watch: Default::default(),
+            bindings,
+            sticky: Default::default(),
+            sticky_apply: None,
+            workspace: 0,
+            ws_focus: Vec::new(),
+            overview: None,
+            snap_preview: None,
+            night_applied: None,
+            night_overlay: None,
+            restrictions: None,
         }
     }
 
@@ -329,6 +375,11 @@ impl Ferrite {
                     let _ = xwm.raise_window(x);
                 }
                 keyboard.set_focus(self, Focus::of_window(w), serial);
+                let ws = crate::wm::win_state(w).borrow().workspace;
+                self.ws_focus.resize(9, None);
+                if ws < 9 {
+                    self.ws_focus[ws] = Some(w.clone());
+                }
             }
             None => keyboard.set_focus(self, None, serial),
         }

@@ -28,7 +28,9 @@ use smithay::{
             element::{
                 AsRenderElements, Kind,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                solid::{SolidColorBuffer, SolidColorRenderElement},
                 surface::WaylandSurfaceRenderElement,
+                utils::RescaleRenderElement,
             },
             gles::GlesRenderer,
         },
@@ -60,6 +62,16 @@ render_elements! {
     pub FrameElement<=GlesRenderer>;
     Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+    Solid=SolidColorRenderElement,
+}
+
+render_elements! {
+    /// What goes on screen: elements as they are, or scaled (window
+    /// animations, the overview, zoom).
+    pub OutputElement<=GlesRenderer>;
+    Frame=FrameElement,
+    Scaled=RescaleRenderElement<FrameElement>,
+    Zoomed=RescaleRenderElement<RescaleRenderElement<FrameElement>>,
 }
 
 pub struct Udev {
@@ -73,6 +85,8 @@ pub struct Udev {
     renderer: GlesRenderer,
     pub heads: Vec<Head>,
     cursor: (MemoryRenderBuffer, Point<i32, Logical>),
+    /// Plain-colour overlays by name (kept so damage tracking knows them).
+    solids: std::collections::HashMap<String, SolidColorBuffer>,
 }
 
 /// One lit display.
@@ -259,7 +273,8 @@ pub fn run(
         render_node,
         renderer,
         heads: Vec::new(),
-        cursor: cursor_buffer(state.config.accent()),
+        cursor: cursor_buffer(state.config.accent(), state.config.accessibility.cursor_size),
+        solids: Default::default(),
     });
     state.configure_outputs();
     if state.udev.as_ref().is_some_and(|u| u.heads.is_empty()) {
@@ -334,7 +349,16 @@ impl Ferrite {
 
         for (conn, mode) in &wanted {
             let wl_mode = WlMode::from(*mode);
+            let dcfg = self.config.display(&name_of(conn));
+            let transform = rotation(dcfg.rotation);
+            let oscale = smithay::output::Scale::Fractional(dcfg.scale.clamp(0.5, 4.0));
             if let Some(h) = udev.heads.iter_mut().find(|h| h.conn == conn.handle()) {
+                if h.output.current_transform() != transform
+                    || (h.output.current_scale().fractional_scale() - dcfg.scale.clamp(0.5, 4.0)).abs() > 0.001
+                {
+                    h.output.change_current_state(None, Some(transform), Some(oscale), None);
+                    h.dirty = true;
+                }
                 if h.mode != *mode {
                     match h.compositor.use_mode(*mode) {
                         Ok(()) => {
@@ -375,7 +399,7 @@ impl Ferrite {
             for m in conn.modes() {
                 output.add_mode(WlMode::from(*m));
             }
-            output.change_current_state(Some(wl_mode), Some(Transform::Normal), None, None);
+            output.change_current_state(Some(wl_mode), Some(transform), Some(oscale), None);
             if let Some(p) = conn
                 .modes()
                 .iter()
@@ -442,7 +466,15 @@ impl Ferrite {
         let mut geos = Vec::new();
         for (_, _, i) in order {
             let h = &mut udev.heads[i];
-            let (w, hh) = h.mode.size();
+            let (mw, mh) = h.mode.size();
+            let logical = h
+                .output
+                .current_transform()
+                .transform_size(Size::<i32, smithay::utils::Physical>::from((mw as i32, mh as i32)))
+                .to_f64()
+                .to_logical(h.output.current_scale().fractional_scale())
+                .to_i32_round::<i32>();
+            let (w, hh) = (logical.w as u16, logical.h as u16);
             self.space.map_output(&h.output, (x, 0));
             h.output
                 .change_current_state(None, None, None, Some((x, 0).into()));
@@ -489,8 +521,19 @@ impl Ferrite {
         let _ = info.save();
 
         let primary = self.output_geometry();
+        let primary_scale = self
+            .output()
+            .map(|o| o.current_scale().fractional_scale().ceil() as i32)
+            .unwrap_or(1);
         if let (Some(shell), Some(primary)) = (self.shell.as_mut(), primary) {
-            shell.set_outputs(primary, &geos);
+            shell.set_outputs(primary, &geos, primary_scale);
+            // Titlebars are drawn at the shell's scale.
+            for w in &self.windows {
+                wm::win_state(w).borrow_mut().titlebar = None;
+            }
+        }
+        if let Some(t) = self.night_applied {
+            self.apply_night_light(Some(t));
         }
         // Bring back windows and the pointer that are now off-screen.
         let lost: Vec<_> = self
@@ -558,7 +601,7 @@ impl Ferrite {
         let mut panel_visible = false;
         if self.shell.is_some() {
             let tasks = self
-                .windows
+                .task_windows()
                 .iter()
                 .map(|w| {
                     let minimized = self.minimized.contains(w);
@@ -570,7 +613,8 @@ impl Ferrite {
                     }
                 })
                 .collect();
-            let actions = self.shell.as_mut().unwrap().update(tasks);
+            let ws = self.workspace_info();
+            let actions = self.shell.as_mut().unwrap().update(tasks, ws);
             if !actions.is_empty() {
                 self.run_shell_actions(actions);
             }
@@ -589,20 +633,32 @@ impl Ferrite {
     }
 
     /// Everything on `output`, front to back. The pointer (and the
-    /// screenshot overlay) only when drawing for the screen.
+    /// screenshot overlay, night light tint and zoom) only when drawing
+    /// for the screen.
     fn head_elements(
         &mut self,
         output: &Output,
         decorated: &[smithay::desktop::Window],
         panel_visible: bool,
         with_cursor: bool,
-    ) -> Vec<FrameElement> {
+    ) -> Vec<OutputElement> {
         let locked = self.locked();
+        let zoom = self.config.accessibility.zoom;
+        let night = self.night_overlay;
+        let pointer_pos = self.seat.get_pointer().unwrap().current_location();
+        let hovered_slot = self.overview_hover();
+        let accent = self.config.accent();
+        let snap_preview = self.snap_preview;
+        let ssd: Vec<smithay::desktop::Window> = self
+            .overview
+            .as_ref()
+            .map(|o| o.slots.iter().map(|(w, _)| w.clone()).filter(|w| self.has_ssd(w)).collect())
+            .unwrap_or_default();
         let Some(udev) = self.udev.as_mut() else {
             return Vec::new();
         };
         let Udev {
-            renderer, cursor, ..
+            renderer, cursor, solids, ..
         } = udev;
         let output = output.clone();
         let Some(out_geo) = self.space.output_geometry(&output) else {
@@ -610,17 +666,19 @@ impl Ferrite {
         };
         let off = out_geo.loc;
         let scale = Scale::from(output.current_scale().fractional_scale());
-        let mut elements: Vec<FrameElement> = Vec::new();
+        let phys = |p: Point<i32, Logical>| (p - off).to_f64().to_physical(scale).to_i32_round();
+        let mut elements: Vec<OutputElement> = Vec::new();
         let memory = |renderer: &mut GlesRenderer,
                       buf: &MemoryRenderBuffer,
                       loc: Point<i32, Logical>,
+                      alpha: Option<f32>,
                       kind: Kind|
          -> Option<FrameElement> {
             MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 (loc - off).to_f64().to_physical(scale),
                 buf,
-                None,
+                alpha,
                 None,
                 None,
                 kind,
@@ -629,6 +687,20 @@ impl Ferrite {
             .ok()
             .map(FrameElement::Memory)
         };
+        let mut solid = |key: &str, r: Rectangle<i32, Logical>, color: [f32; 4]| -> FrameElement {
+            let buf = solids
+                .entry(format!("{}/{key}", output.name()))
+                .or_insert_with(|| SolidColorBuffer::new(r.size, color));
+            buf.update(r.size, color);
+            FrameElement::Solid(SolidColorRenderElement::from_buffer(
+                buf,
+                (r.loc - off).to_physical_precise_round(scale),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            ))
+        };
+        let plain = |e: FrameElement| OutputElement::Frame(e);
 
         // A shadow under `r`: its eight pieces from the shadow texture.
         let shadow = |renderer: &mut GlesRenderer,
@@ -652,56 +724,56 @@ impl Ferrite {
                 })
                 .collect()
         };
+        let rgba = |hex: u32, a: f32| {
+            [
+                ((hex >> 16) & 0xff) as f32 / 255.0 * a,
+                ((hex >> 8) & 0xff) as f32 / 255.0 * a,
+                (hex & 0xff) as f32 / 255.0 * a,
+                a,
+            ]
+        };
 
         // Front to back.
         if let crate::screenshot::Shot::Selecting(sel) = &self.shot
             && sel.output == out_geo
             && with_cursor
         {
-            elements.extend(memory(renderer, &sel.overlay, sel.output.loc, Kind::Unspecified));
+            elements.extend(memory(renderer, &sel.overlay, sel.output.loc, None, Kind::Unspecified).map(plain));
         }
-        if self.cursor_visible && with_cursor {
-            let pos = self.seat.get_pointer().unwrap().current_location();
-            if out_geo.to_f64().contains(pos) {
-                elements.extend(memory(
-                    renderer,
-                    &cursor.0,
-                    pos.to_i32_round() - cursor.1,
-                    Kind::Cursor,
-                ));
-            }
+        if self.cursor_visible && with_cursor && out_geo.to_f64().contains(pointer_pos) {
+            elements.extend(
+                memory(renderer, &cursor.0, pointer_pos.to_i32_round() - cursor.1, None, Kind::Cursor).map(plain),
+            );
+        }
+        if let Some(k) = night
+            && with_cursor
+        {
+            // Warm tint where the display can't change its colours itself.
+            let strength = ((6500.0 - k.clamp(1000, 6500) as f32) / 5500.0) * 0.32;
+            elements.push(plain(solid("night", out_geo, rgba(0xff8a1e, strength))));
         }
         let shell = self.shell.as_ref();
         if let Some(lock) = shell.and_then(|s| s.lock.as_ref()) {
             if lock.region.rect.overlaps(out_geo) {
-                elements.extend(memory(
-                    renderer,
-                    &lock.region.buffer,
-                    lock.region.rect.loc,
-                    Kind::Unspecified,
-                ));
+                elements.extend(memory(renderer, &lock.region.buffer, lock.region.rect.loc, None, Kind::Unspecified).map(plain));
             }
         } else if let Some(shell) = shell {
+            if let Some((_, r, _)) = shell.osd.as_ref()
+                && r.rect.overlaps(out_geo)
+            {
+                elements.extend(memory(renderer, &r.buffer, r.rect.loc, None, Kind::Unspecified).map(plain));
+                elements.extend(shadow(renderer, &shell.shadows.toast, r.rect).into_iter().map(plain));
+            }
             for t in &shell.toasts {
-                elements.extend(memory(
-                    renderer,
-                    &t.region.buffer,
-                    t.region.rect.loc,
-                    Kind::Unspecified,
-                ));
-                elements.extend(shadow(renderer, &shell.shadows.toast, t.region.rect));
+                elements.extend(memory(renderer, &t.region.buffer, t.region.rect.loc, None, Kind::Unspecified).map(plain));
+                elements.extend(shadow(renderer, &shell.shadows.toast, t.region.rect).into_iter().map(plain));
             }
             if panel_visible {
                 if let Some((_, r)) = shell.menu.as_ref() {
-                    elements.extend(memory(renderer, &r.buffer, r.rect.loc, Kind::Unspecified));
-                    elements.extend(shadow(renderer, &shell.shadows.menu, r.rect));
+                    elements.extend(memory(renderer, &r.buffer, r.rect.loc, None, Kind::Unspecified).map(plain));
+                    elements.extend(shadow(renderer, &shell.shadows.menu, r.rect).into_iter().map(plain));
                 }
-                elements.extend(memory(
-                    renderer,
-                    &shell.panel.buffer,
-                    shell.panel.rect.loc,
-                    Kind::Unspecified,
-                ));
+                elements.extend(memory(renderer, &shell.panel.buffer, shell.panel.rect.loc, None, Kind::Unspecified).map(plain));
             }
         }
         if !locked {
@@ -721,52 +793,115 @@ impl Ferrite {
                 }
                 out
             };
-            elements.extend(layers(renderer, &[Layer::Overlay, Layer::Top]));
-            for w in self.space.elements().rev() {
-                let Some(geo) = self.space.element_geometry(w) else {
-                    continue;
-                };
-                let deco = decorated.contains(w);
-                let full = if deco {
-                    Rectangle::new(
-                        (geo.loc.x, geo.loc.y - TITLEBAR).into(),
-                        (geo.size.w, geo.size.h + TITLEBAR).into(),
-                    )
-                } else {
-                    geo
-                };
-                if !full.overlaps(out_geo) {
-                    continue;
+            elements.extend(layers(renderer, &[Layer::Overlay, Layer::Top]).into_iter().map(plain));
+            if let Some(r) = snap_preview
+                && r.overlaps(out_geo)
+            {
+                let inner = Rectangle::new((r.loc.x + 8, r.loc.y + 8).into(), (r.size.w - 16, r.size.h - 16).into());
+                elements.push(plain(solid("snap", inner, rgba(accent, 0.28))));
+            }
+            if let Some(ov) = self.overview.as_ref() {
+                // The overview: every window shrunk into its slot, the rest dimmed.
+                for (i, (w, slot)) in ov.slots.iter().enumerate() {
+                    if !slot.overlaps(out_geo) {
+                        continue;
+                    }
+                    let Some(geo) = self.space.element_geometry(w).or_else(|| Some(Rectangle::from_size(w.geometry().size))) else {
+                        continue;
+                    };
+                    let deco = decorated.contains(w) || ssd.contains(w);
+                    let tb = if deco { TITLEBAR } else { 0 };
+                    let full_w = geo.size.w.max(1) as f64;
+                    let f = slot.size.w as f64 / full_w;
+                    let origin = phys(slot.loc);
+                    let content_loc = Point::<i32, Logical>::from((slot.loc.x, slot.loc.y + tb)) - w.geometry().loc;
+                    let mut inner: Vec<FrameElement> = w.render_elements::<FrameElement>(renderer, phys(content_loc), scale, 1.0);
+                    if deco && let Some((_, buf)) = wm::win_state(w).borrow().titlebar.as_ref() {
+                        inner.extend(memory(renderer, buf, slot.loc, None, Kind::Unspecified));
+                    }
+                    elements.extend(inner.into_iter().map(|e| OutputElement::Scaled(RescaleRenderElement::from_element(e, origin, f))));
+                    let ring = Rectangle::new((slot.loc.x - 4, slot.loc.y - 4).into(), (slot.size.w + 8, slot.size.h + 8).into());
+                    if i == ov.selected {
+                        elements.push(plain(solid("ov-sel", ring, rgba(accent, 1.0))));
+                    } else if hovered_slot == Some(i) {
+                        elements.push(plain(solid("ov-hover", ring, rgba(0xffffff, 0.35))));
+                    }
                 }
-                let render_loc =
-                    (geo.loc - w.geometry().loc - off).to_physical_precise_round(scale);
-                elements
-                    .extend(w.render_elements::<FrameElement>(renderer, render_loc, scale, 1.0));
-                if deco && let Some((key, buf)) = wm::win_state(w).borrow().titlebar.as_ref() {
-                    let loc = Point::from((geo.loc.x, geo.loc.y - TITLEBAR));
-                    elements.extend(memory(renderer, buf, loc, Kind::Unspecified));
-                    if !key.maximized
-                        && let Some(shell) = shell
-                    {
-                        let tex = if key.active {
-                            &shell.shadows.window
-                        } else {
-                            &shell.shadows.window_inactive
-                        };
-                        elements.extend(shadow(renderer, tex, full));
+                elements.push(plain(solid("dim", out_geo, rgba(0x000000, 0.55))));
+            } else {
+                for w in self.space.elements().rev() {
+                    let Some(geo) = self.space.element_geometry(w) else {
+                        continue;
+                    };
+                    let deco = decorated.contains(w);
+                    let full = if deco {
+                        Rectangle::new(
+                            (geo.loc.x, geo.loc.y - TITLEBAR).into(),
+                            (geo.size.w, geo.size.h + TITLEBAR).into(),
+                        )
+                    } else {
+                        geo
+                    };
+                    if !full.overlaps(out_geo) {
+                        continue;
+                    }
+                    let progress = crate::workspaces::open_progress(w);
+                    let alpha = progress.unwrap_or(1.0) as f32;
+                    let render_loc =
+                        (geo.loc - w.geometry().loc - off).to_physical_precise_round(scale);
+                    let mut win: Vec<FrameElement> = w.render_elements::<FrameElement>(renderer, render_loc, scale, alpha);
+                    if deco && let Some((key, buf)) = wm::win_state(w).borrow().titlebar.as_ref() {
+                        let loc = Point::from((geo.loc.x, geo.loc.y - TITLEBAR));
+                        win.extend(memory(renderer, buf, loc, Some(alpha), Kind::Unspecified));
+                        if !key.maximized
+                            && progress.is_none()
+                            && let Some(shell) = shell
+                        {
+                            let tex = if key.active {
+                                &shell.shadows.window
+                            } else {
+                                &shell.shadows.window_inactive
+                            };
+                            win.extend(shadow(renderer, tex, full));
+                        }
+                    }
+                    match progress {
+                        // Opening: fade in and grow from 92% about the middle.
+                        Some(p) => {
+                            let c = phys(crate::state::center(full).to_i32_round());
+                            let f = 0.92 + 0.08 * p;
+                            elements.extend(win.into_iter().map(|e| OutputElement::Scaled(RescaleRenderElement::from_element(e, c, f))));
+                        }
+                        None => elements.extend(win.into_iter().map(plain)),
                     }
                 }
             }
-            elements.extend(layers(renderer, &[Layer::Bottom, Layer::Background]));
+            elements.extend(layers(renderer, &[Layer::Bottom, Layer::Background]).into_iter().map(plain));
         }
         if let Some(shell) = shell {
             for (geo, buf) in &shell.wallpapers {
                 if *geo == out_geo {
-                    elements.extend(memory(renderer, buf, geo.loc, Kind::Unspecified));
+                    elements.extend(memory(renderer, buf, geo.loc, None, Kind::Unspecified).map(plain));
                 }
             }
         }
 
+        // Zoom: magnify around the pointer (it stays where it is on screen).
+        if with_cursor && zoom > 1.01 {
+            let origin = if out_geo.to_f64().contains(pointer_pos) {
+                (pointer_pos - off.to_f64()).to_physical(scale).to_i32_round()
+            } else {
+                phys(crate::state::center(out_geo).to_i32_round())
+            };
+            elements = elements
+                .into_iter()
+                .map(|e| match e {
+                    OutputElement::Frame(e) => OutputElement::Scaled(RescaleRenderElement::from_element(e, origin, zoom)),
+                    OutputElement::Scaled(e) => OutputElement::Zoomed(RescaleRenderElement::from_element(e, origin, zoom)),
+                    other => other,
+                })
+                .collect();
+        }
         elements
     }
 
@@ -822,7 +957,7 @@ impl Ferrite {
         let panel_visible =
             self.shell.is_some() && !self.focused_window().is_some_and(|w| wm::is_fullscreen(&w));
         let elements = self.head_elements(output, &decorated, panel_visible, false);
-        let size = output.current_mode()?.size;
+        let size = output.current_transform().transform_size(output.current_mode()?.size);
         let scale = Scale::from(output.current_scale().fractional_scale());
         let renderer = &mut self.udev.as_mut()?.renderer;
         let buf_size: Size<i32, BufferCoord> = (size.w, size.h).into();
@@ -891,9 +1026,25 @@ impl Ferrite {
     pub fn send_frame_callbacks(&mut self, output: &Output) {
         let time = self.start_time.elapsed();
         let throttle = Some(Duration::from_millis(995));
+        let int_scale = output.current_scale().integer_scale();
+        let frac = output.current_scale().fractional_scale();
+        let transform = output.current_transform();
         for window in self.space.elements() {
             if self.space.outputs_for_element(window).contains(output) {
                 window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
+                // HiDPI: tell the app what scale to draw at.
+                if let Some(surface) = smithay::wayland::seat::WaylandFocus::wl_surface(window) {
+                    smithay::wayland::compositor::with_surface_tree_downward(
+                        &surface,
+                        (),
+                        |_, _, _| smithay::wayland::compositor::TraversalAction::DoChildren(()),
+                        |s, data, _| {
+                            smithay::wayland::compositor::send_surface_state(s, data, int_scale, transform);
+                            smithay::wayland::fractional_scale::with_fractional_scale(data, |fs| fs.set_preferred_scale(frac));
+                        },
+                        |_, _, _| true,
+                    );
+                }
             }
         }
         for layer in layer_map_for_output(output).layers() {
@@ -902,10 +1053,44 @@ impl Ferrite {
     }
 }
 
+/// Display rotation from the settings (degrees clockwise).
+fn rotation(deg: u32) -> Transform {
+    match deg % 360 {
+        90 => Transform::_90,
+        180 => Transform::_180,
+        270 => Transform::_270,
+        _ => Transform::Normal,
+    }
+}
+
+impl Ferrite {
+    /// Warm the displays' colours (night light), or set them back. Uses the
+    /// display's colour tables when it has them, else a tint over the screen.
+    pub fn apply_night_light(&mut self, kelvin: Option<u32>) {
+        let Some(udev) = self.udev.as_mut() else { return };
+        let (r, g, b) = crate::workspaces::kelvin_rgb(kelvin.unwrap_or(6500));
+        let mut all_ok = true;
+        for h in &udev.heads {
+            let len = udev.drm.get_crtc(h.crtc).map(|c| c.gamma_length() as usize).unwrap_or(0);
+            if len < 2 {
+                all_ok = false;
+                continue;
+            }
+            let ramp = |m: f64| -> Vec<u16> { (0..len).map(|i| ((i as f64 / (len - 1) as f64) * m * 65535.0) as u16).collect() };
+            if let Err(e) = udev.drm.set_gamma(h.crtc, &ramp(r), &ramp(g), &ramp(b)) {
+                tracing::debug!("gamma: {e}");
+                all_ok = false;
+            }
+        }
+        self.night_overlay = if all_ok { None } else { kelvin };
+        self.needs_redraw = true;
+    }
+}
+
 impl Udev {
     /// Redraw the pointer in a new accent colour.
-    pub fn set_accent(&mut self, accent: u32) {
-        self.cursor = cursor_buffer(accent);
+    pub fn set_accent(&mut self, accent: u32, cursor_size: f64) {
+        self.cursor = cursor_buffer(accent, cursor_size);
         for head in &mut self.heads {
             head.dirty = true;
         }
@@ -913,16 +1098,19 @@ impl Udev {
 }
 
 /// The pointer in the accent colour (see ferrite_ui::cursor), with its hotspot.
-fn cursor_buffer(accent: u32) -> (MemoryRenderBuffer, Point<i32, Logical>) {
-    let c = ferrite_ui::cursor::arrow(ferrite_ui::Color::hex(accent), 1.0);
+fn cursor_buffer(accent: u32, size: f64) -> (MemoryRenderBuffer, Point<i32, Logical>) {
+    // Drawn at twice the size and scaled down: sharp on HiDPI screens.
+    let size = size.clamp(1.0, 3.0);
+    let c = ferrite_ui::cursor::arrow(ferrite_ui::Color::hex(accent), (2.0 * size) as f32);
     let buf = MemoryRenderBuffer::from_slice(
         &c.image.data,
         // tiny-skia's RGBA bytes are DRM's ABGR8888 (little-endian).
         Fourcc::Abgr8888,
         (c.image.width as i32, c.image.height as i32),
-        1,
+        2,
         Transform::Normal,
         None,
     );
-    (buf, Point::from(c.hotspot))
+    let hot: Point<i32, Logical> = Point::from(c.hotspot);
+    (buf, (hot.x / 2, hot.y / 2).into())
 }

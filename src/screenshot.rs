@@ -226,46 +226,65 @@ impl Ferrite {
     }
 
     fn screenshot_note(&mut self, summary: &str, body: &str, open: Option<PathBuf>) {
-        self.internal_note_id = self.internal_note_id.wrapping_add(1);
-        let id = NOTE_BASE + (self.internal_note_id & 0x0FFF_FFFF);
         let mut actions = Vec::new();
         if let Some(p) = open {
-            actions.push(("default".to_string(), "Open".to_string()));
-            actions.push(("folder".to_string(), "Show in Files".to_string()));
-            self.note_files.insert(id, p);
+            let dir = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+            actions.push(("default".into(), "Open".into(), NoteAction::Run(format!("ferrite-images {}", shell_quote(&p.to_string_lossy())))));
+            actions.push(("folder".into(), "Show in Files".into(), NoteAction::Run(format!("ferrite-files {}", shell_quote(&dir)))));
         }
+        self.internal_note(summary, body, "camera-photo", actions, false);
+    }
+
+    /// Show a notification of the desktop's own. `actions` are (key,
+    /// label, what to do); "default" is clicking the notification.
+    pub fn internal_note(&mut self, summary: &str, body: &str, icon: &str, actions: Vec<(String, String, NoteAction)>, critical: bool) {
+        self.internal_note_id = self.internal_note_id.wrapping_add(1);
+        let id = NOTE_BASE + (self.internal_note_id & 0x0FFF_FFFF);
+        let labels = actions.iter().map(|(k, l, _)| (k.clone(), l.clone())).collect();
+        if !actions.is_empty() {
+            self.note_actions.insert(id, actions.into_iter().map(|(k, _, a)| (k, a)).collect());
+        }
+        let note = Note {
+            id,
+            app: "Ferrite".into(),
+            icon: icon.into(),
+            summary: summary.into(),
+            body: body.into(),
+            actions: labels,
+            timeout: if critical { None } else { Some(6000) },
+            critical,
+        };
         if let Some(shell) = self.shell.as_mut() {
-            shell.notify(Note {
-                id,
-                app: "Screenshot".into(),
-                icon: "camera-photo".into(),
-                summary: summary.into(),
-                body: body.into(),
-                actions,
-                timeout: Some(6000),
-                critical: false,
-            });
+            if self.config.notifications.do_not_disturb && !critical {
+                shell.remember(note);
+            } else {
+                shell.notify(note);
+            }
         }
         self.needs_redraw = true;
     }
 
     /// A click on one of our own notifications.
     pub fn internal_note_action(&mut self, id: u32, key: &str) {
-        let Some(path) = self.note_files.remove(&id) else {
+        let Some(actions) = self.note_actions.remove(&id) else {
             return;
         };
-        let p = path.to_string_lossy().to_string();
-        match key {
-            "folder" => {
-                let dir = path.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
-                crate::spawn(&format!("ferrite-files {}", shell_quote(&dir)));
-            }
-            _ => crate::spawn(&format!("ferrite-images {}", shell_quote(&p))),
+        match actions.into_iter().find(|(k, _)| k == key).map(|(_, a)| a) {
+            Some(NoteAction::Run(cmd)) => crate::spawn(&cmd),
+            Some(NoteAction::Eject(drive)) => self.sys(crate::sysstate::SysCmd::Eject(drive)),
+            None => {}
         }
     }
 }
 
-fn shell_quote(s: &str) -> String {
+/// What clicking one of the desktop's own notifications does.
+#[derive(Clone, Debug)]
+pub enum NoteAction {
+    Run(String),
+    Eject(String),
+}
+
+pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

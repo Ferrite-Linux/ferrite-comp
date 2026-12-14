@@ -21,11 +21,15 @@ use smithay::{
     utils::{Logical, Point, SERIAL_COUNTER},
 };
 
+use smithay::desktop::Window;
+use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
+
 use crate::shell::{Action as ShellAction, Menu};
 use crate::state::Ferrite;
 use crate::wm::Part;
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 
 /// Apply pointer settings to a libinput device.
 pub fn configure_device(
@@ -47,17 +51,35 @@ pub fn configure_device(
 enum Action {
     Quit,
     SwitchVt(i32),
-    Terminal,
-    ToggleLauncher,
-    CloseWindow,
-    ToggleMaximize,
-    Minimize,
-    Cycle,
-    Lock,
-    /// Print (false) or Shift+Print (true).
-    Screenshot(bool),
+    /// A configurable shortcut by action name (see `ferrite_config::SHORTCUTS`).
+    Shortcut(String),
+    /// Super+1..9.
+    Workspace(usize),
+    /// Volume, brightness and media keys.
+    Media(u32),
     /// Swallowed (went to the shell).
     None,
+}
+
+/// Keys that work everywhere, even on the lock screen.
+fn is_media(sym: u32) -> bool {
+    matches!(
+        sym,
+        keysyms::KEY_XF86AudioRaiseVolume
+            | keysyms::KEY_XF86AudioLowerVolume
+            | keysyms::KEY_XF86AudioMute
+            | keysyms::KEY_XF86AudioMicMute
+            | keysyms::KEY_XF86MonBrightnessUp
+            | keysyms::KEY_XF86MonBrightnessDown
+            | keysyms::KEY_XF86AudioPlay
+            | keysyms::KEY_XF86AudioPause
+            | keysyms::KEY_XF86AudioNext
+            | keysyms::KEY_XF86AudioPrev
+            | keysyms::KEY_XF86Sleep
+            | keysyms::KEY_XF86Calculator
+            | keysyms::KEY_XF86Explorer
+            | keysyms::KEY_XF86Tools
+    )
 }
 
 impl Ferrite {
@@ -167,10 +189,24 @@ impl Ferrite {
             time,
             |state, mods, handle| {
                 let sym = handle.modified_sym().raw();
+                // The key as on a plain US layout, so shortcuts work in any.
+                let base = handle.raw_latin_sym_or_raw_current_sym().map(|k| k.raw()).unwrap_or(sym);
                 let is_logo = matches!(sym, keysyms::KEY_Super_L | keysyms::KEY_Super_R);
+                if state.config.accessibility.sticky_keys
+                    && let Some(m) = state.sticky.key(sym, pressed)
+                {
+                    state.sticky_apply = Some(m);
+                }
+                let km = crate::keys::Mods::of(mods);
+                let km = crate::keys::Mods {
+                    logo: km.logo || state.sticky.latched.logo,
+                    ctrl: km.ctrl || state.sticky.latched.ctrl,
+                    alt: km.alt || state.sticky.latched.alt,
+                    shift: km.shift || state.sticky.latched.shift,
+                };
                 if pressed {
                     let locked = state.locked();
-                    if mods.ctrl && mods.alt {
+                    if km.ctrl && km.alt {
                         if sym == keysyms::KEY_BackSpace && !locked {
                             return FilterResult::Intercept(Action::Quit);
                         }
@@ -182,7 +218,12 @@ impl Ferrite {
                             ));
                         }
                     }
+                    if is_media(sym) {
+                        return FilterResult::Intercept(Action::Media(sym));
+                    }
                     state.logo_alone = is_logo;
+                } else if is_media(sym) {
+                    return FilterResult::Intercept(Action::None);
                 }
                 // Picking a screenshot area: Esc cancels, Enter takes it all.
                 if state.selecting_screenshot() {
@@ -195,15 +236,34 @@ impl Ferrite {
                     }
                     return FilterResult::Intercept(Action::None);
                 }
-                if pressed && sym == keysyms::KEY_Print && !state.locked() {
-                    return FilterResult::Intercept(Action::Screenshot(mods.shift));
+                // The window overview takes arrows, Enter and Escape.
+                if state.overview.is_some() {
+                    if pressed {
+                        state.overview_key(sym);
+                    }
+                    if !is_logo {
+                        return FilterResult::Intercept(Action::None);
+                    }
                 }
+                // The shortcut editor in Settings is listening.
                 let Some(shell) = state.shell.as_mut() else {
                     return FilterResult::Forward;
                 };
+                let locked = shell.lock.is_some();
+                // A full-screen game or remote desktop may ask for every key.
+                let inhibited = state
+                    .seat
+                    .get_keyboard()
+                    .and_then(|k| k.current_focus())
+                    .and_then(|f| smithay::wayland::seat::WaylandFocus::wl_surface(&f).map(|s| s.into_owned()))
+                    .and_then(|f| state.seat.keyboard_shortcuts_inhibitor_for_surface(&f))
+                    .is_some_and(|i| i.is_active());
                 if !pressed {
-                    if is_logo && std::mem::take(&mut state.logo_alone) {
-                        return FilterResult::Intercept(Action::ToggleLauncher);
+                    if is_logo && std::mem::take(&mut state.logo_alone) && !locked && !inhibited {
+                        let launcher = state.config.shortcut("launcher");
+                        if crate::keys::parse(&launcher).is_some_and(|b| b.sym.is_none()) {
+                            return FilterResult::Intercept(Action::Shortcut("launcher".into()));
+                        }
                     }
                     return if shell.wants_keys() {
                         FilterResult::Intercept(Action::None)
@@ -211,27 +271,12 @@ impl Ferrite {
                         FilterResult::Forward
                     };
                 }
-                if mods.logo && shell.lock.is_none() {
-                    match sym {
-                        keysyms::KEY_l | keysyms::KEY_L => {
-                            return FilterResult::Intercept(Action::Lock);
-                        }
-                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
-                            return FilterResult::Intercept(Action::Terminal);
-                        }
-                        keysyms::KEY_q | keysyms::KEY_Q => {
-                            return FilterResult::Intercept(Action::CloseWindow);
-                        }
-                        keysyms::KEY_Up => return FilterResult::Intercept(Action::ToggleMaximize),
-                        keysyms::KEY_Down => return FilterResult::Intercept(Action::Minimize),
-                        _ => {}
+                if !locked && !inhibited && !crate::keys::is_modifier(sym) {
+                    if let Some(a) = crate::keys::find(&state.bindings, km, base).or_else(|| crate::keys::find(&state.bindings, km, sym)) {
+                        return FilterResult::Intercept(Action::Shortcut(a.to_string()));
                     }
-                }
-                if mods.alt && !mods.ctrl && shell.lock.is_none() {
-                    match sym {
-                        keysyms::KEY_F4 => return FilterResult::Intercept(Action::CloseWindow),
-                        keysyms::KEY_Tab => return FilterResult::Intercept(Action::Cycle),
-                        _ => {}
+                    if km.logo && !km.ctrl && !km.alt && (keysyms::KEY_1..=keysyms::KEY_9).contains(&base) {
+                        return FilterResult::Intercept(Action::Workspace((base - keysyms::KEY_1) as usize));
                     }
                 }
                 if shell.wants_keys() && !is_logo {
@@ -261,6 +306,16 @@ impl Ferrite {
                 FilterResult::Forward
             },
         );
+        if let Some(m) = self.sticky_apply.take()
+            && let Some(kb) = self.seat.get_keyboard()
+        {
+            let mut st = kb.modifier_state();
+            st.ctrl = m.ctrl;
+            st.alt = m.alt;
+            st.shift = m.shift;
+            st.logo = m.logo;
+            kb.set_modifier_state(st);
+        }
         let focused = self.focused_window();
         let handled = action.is_some();
         match action {
@@ -270,36 +325,172 @@ impl Ferrite {
                     udev.change_vt(vt);
                 }
             }
-            Some(Action::Terminal) => crate::spawn(crate::TERMINAL),
-            Some(Action::ToggleLauncher) => {
-                if let Some(shell) = self.shell.as_mut()
-                    && shell.lock.is_none()
-                {
-                    shell.toggle_menu(Menu::Launcher);
-                }
-            }
-            Some(Action::CloseWindow) => {
-                if let Some(w) = focused {
-                    self.close(&w);
-                }
-            }
-            Some(Action::ToggleMaximize) => {
-                if let Some(w) = focused {
-                    self.toggle_maximize(&w);
-                }
-            }
-            Some(Action::Minimize) => {
-                if let Some(w) = focused {
-                    self.minimize(&w);
-                }
-            }
-            Some(Action::Cycle) => self.cycle_focus(),
-            Some(Action::Lock) => self.lock(),
-            Some(Action::Screenshot(region)) => self.request_screenshot(region),
+            Some(Action::Shortcut(a)) => self.run_shortcut(&a, focused),
+            Some(Action::Workspace(i)) => self.switch_workspace(i),
+            Some(Action::Media(sym)) => self.media_key(sym),
             Some(Action::None) | None => {}
         }
         if handled {
             self.needs_redraw = true;
+        }
+    }
+
+    fn run_shortcut(&mut self, action: &str, focused: Option<Window>) {
+        let locked = self.locked();
+        match action {
+            "launcher" => {
+                if let Some(shell) = self.shell.as_mut()
+                    && !locked
+                {
+                    shell.toggle_menu(Menu::Launcher);
+                }
+            }
+            "terminal" => self.launch(crate::TERMINAL),
+            "files" => self.launch("ferrite-files"),
+            "settings" => self.launch("ferrite-settings"),
+            "overview" => self.toggle_overview(),
+            "close" => {
+                if let Some(w) = focused {
+                    self.close(&w);
+                }
+            }
+            "maximize" => {
+                if let Some(w) = focused {
+                    self.toggle_maximize(&w);
+                }
+            }
+            "minimize" => {
+                if let Some(w) = focused {
+                    self.minimize(&w);
+                }
+            }
+            "snap-left" | "snap-right" => {
+                if let Some(w) = focused {
+                    self.snap(&w, if action == "snap-left" { crate::workspaces::Snap::Left } else { crate::workspaces::Snap::Right });
+                }
+            }
+            "cycle" => self.cycle_focus(),
+            "lock" => self.lock(),
+            "screenshot" => self.request_screenshot(false),
+            "screenshot-area" => self.request_screenshot(true),
+            "workspace-next" => self.switch_workspace(self.workspace + 1),
+            "workspace-prev" => {
+                if self.workspace > 0 {
+                    self.switch_workspace(self.workspace - 1);
+                }
+            }
+            "move-next" | "move-prev" => {
+                if let Some(w) = focused {
+                    let to = if action == "move-next" { self.workspace + 1 } else { self.workspace.saturating_sub(1) };
+                    self.move_to_workspace(&w, to);
+                    self.switch_workspace(to);
+                }
+            }
+            "zoom-in" => self.change_zoom(1.25),
+            "zoom-out" => self.change_zoom(0.8),
+            "screen-reader" => {
+                let mut cfg = self.config.clone();
+                cfg.accessibility.screen_reader = !cfg.accessibility.screen_reader;
+                let on = cfg.accessibility.screen_reader;
+                let _ = cfg.save();
+                self.apply_config(cfg);
+                crate::speech::say(if on { "Screen reader on" } else { "Screen reader off" }, true);
+            }
+            _ => {}
+        }
+    }
+
+    /// Start an app, unless this account may not use it.
+    pub fn launch(&mut self, cmd: &str) {
+        if self.app_allowed(cmd) {
+            crate::spawn(cmd);
+        } else {
+            self.internal_note("Not allowed", "This app isn't allowed on this account.", "dialog-warning", Vec::new(), false);
+        }
+    }
+
+    fn media_key(&mut self, sym: u32) {
+        use crate::quick::Osd;
+        use crate::sysstate::SysCmd;
+        use ferrite_ui::Glyph;
+        let st = self.shell.as_ref().map(|s| s.status.clone()).unwrap_or_default();
+        let step = 0.05;
+        let osd = match sym {
+            keysyms::KEY_XF86AudioRaiseVolume | keysyms::KEY_XF86AudioLowerVolume => {
+                let up = sym == keysyms::KEY_XF86AudioRaiseVolume;
+                self.sys(SysCmd::VolumeStep(if up { step } else { -step }));
+                st.volume.map(|(v, _)| {
+                    let v = (v + if up { step } else { -step }).clamp(0.0, 1.0);
+                    if let Some(s) = self.shell.as_mut() {
+                        s.status.volume = Some((v, false));
+                    }
+                    Osd { glyph: crate::quick::volume_glyph(Some((v, false))), level: Some(v), label: String::new() }
+                })
+            }
+            keysyms::KEY_XF86AudioMute => {
+                self.sys(SysCmd::ToggleMute);
+                st.volume.map(|(v, m)| {
+                    if let Some(s) = self.shell.as_mut() {
+                        s.status.volume = Some((v, !m));
+                    }
+                    Osd { glyph: crate::quick::volume_glyph(Some((v, !m))), level: Some(if m { v } else { 0.0 }), label: String::new() }
+                })
+            }
+            keysyms::KEY_XF86AudioMicMute => {
+                self.sys(SysCmd::ToggleMicMute);
+                let muted = !st.mic_muted;
+                if let Some(s) = self.shell.as_mut() {
+                    s.status.mic_muted = muted;
+                }
+                Some(Osd {
+                    glyph: if muted { Glyph::MicOff } else { Glyph::Mic },
+                    level: None,
+                    label: if muted { "Microphone off".into() } else { "Microphone on".into() },
+                })
+            }
+            keysyms::KEY_XF86MonBrightnessUp | keysyms::KEY_XF86MonBrightnessDown => {
+                let up = sym == keysyms::KEY_XF86MonBrightnessUp;
+                self.sys(SysCmd::BrightnessStep(if up { step } else { -step }));
+                st.brightness.map(|b| {
+                    let b = (b + if up { step } else { -step }).clamp(0.02, 1.0);
+                    if let Some(s) = self.shell.as_mut() {
+                        s.status.brightness = Some(b);
+                    }
+                    Osd { glyph: Glyph::Sun, level: Some(b), label: String::new() }
+                })
+            }
+            keysyms::KEY_XF86AudioPlay | keysyms::KEY_XF86AudioPause => {
+                self.sys(SysCmd::Media("PlayPause"));
+                None
+            }
+            keysyms::KEY_XF86AudioNext => {
+                self.sys(SysCmd::Media("Next"));
+                None
+            }
+            keysyms::KEY_XF86AudioPrev => {
+                self.sys(SysCmd::Media("Previous"));
+                None
+            }
+            keysyms::KEY_XF86Sleep => {
+                crate::spawn("systemctl suspend");
+                None
+            }
+            keysyms::KEY_XF86Calculator if !self.locked() => {
+                self.launch("ferrite-calc");
+                None
+            }
+            keysyms::KEY_XF86Explorer if !self.locked() => {
+                self.launch("ferrite-files");
+                None
+            }
+            keysyms::KEY_XF86Tools if !self.locked() => {
+                self.launch("ferrite-settings");
+                None
+            }
+            _ => None,
+        };
+        if let (Some(o), Some(shell)) = (osd, self.shell.as_mut()) {
+            shell.show_osd(o);
         }
     }
 
@@ -389,6 +580,14 @@ impl Ferrite {
             if button == BTN_LEFT {
                 shell.button(pos, true);
                 self.shell_pressed = true;
+            } else if button == BTN_RIGHT {
+                shell.secondary(pos);
+            }
+            return false;
+        }
+        if self.overview.is_some() {
+            if button == BTN_LEFT {
+                self.overview_click(pos);
             }
             return false;
         }
@@ -452,16 +651,17 @@ impl Ferrite {
     pub fn run_shell_actions(&mut self, actions: Vec<ShellAction>) {
         for a in actions {
             match a {
-                ShellAction::Launch(cmd) => crate::spawn(&cmd),
+                ShellAction::Launch(cmd) => self.launch(&cmd),
                 ShellAction::Task(i) => {
-                    if let Some(w) = self.windows.get(i).cloned() {
+                    if let Some(w) = self.task_windows().get(i).cloned() {
                         self.task_clicked(&w);
                     }
                 }
                 ShellAction::Lock => self.lock(),
                 ShellAction::Unlocked => self.unlocked(),
                 ShellAction::NoteGone(id, _) if id >= crate::screenshot::NOTE_BASE => {
-                    self.note_files.remove(&id);
+                    // Kept: the notification may still be clicked in the history.
+                    let _ = id;
                 }
                 ShellAction::NoteInvoked(id, key) if id >= crate::screenshot::NOTE_BASE => {
                     self.internal_note_action(id, &key);
@@ -479,6 +679,59 @@ impl Ferrite {
                 ShellAction::LogOut => self.loop_signal.stop(),
                 ShellAction::Restart => crate::spawn("systemctl reboot"),
                 ShellAction::PowerOff => crate::spawn("systemctl poweroff"),
+                ShellAction::Suspend => {
+                    self.lock();
+                    crate::spawn("systemctl suspend");
+                }
+                ShellAction::Sys(c) => self.sys(c),
+                ShellAction::Workspace(i) => self.switch_workspace(i),
+                ShellAction::SetDnd(on) => {
+                    let mut cfg = self.config.clone();
+                    cfg.notifications.do_not_disturb = on;
+                    let _ = cfg.save();
+                    self.apply_config(cfg);
+                }
+                ShellAction::SetNightLight(on) => {
+                    let mut cfg = self.config.clone();
+                    cfg.night_light.enabled = on;
+                    cfg.night_light.scheduled = false;
+                    let _ = cfg.save();
+                    self.apply_config(cfg);
+                }
+                ShellAction::TrayClick(id, menu) => {
+                    if let Some(t) = self.tray.as_ref() {
+                        let (x, y) = self.seat.get_pointer().map(|p| p.current_location()).map(|p| (p.x as i32, p.y as i32)).unwrap_or_default();
+                        t.send(if menu { crate::tray::TrayCmd::OpenMenu(id) } else { crate::tray::TrayCmd::Activate(id, x, y) });
+                    }
+                }
+                ShellAction::TraySecondary(id) => {
+                    if let Some(t) = self.tray.as_ref() {
+                        let (x, y) = self.seat.get_pointer().map(|p| p.current_location()).map(|p| (p.x as i32, p.y as i32)).unwrap_or_default();
+                        t.send(crate::tray::TrayCmd::Secondary(id, x, y));
+                    }
+                }
+                ShellAction::TrayMenuClicked(id, entry) => {
+                    if let Some(t) = self.tray.as_ref() {
+                        t.send(crate::tray::TrayCmd::MenuClicked(id, entry));
+                    }
+                }
+                ShellAction::Overview => self.toggle_overview(),
+                ShellAction::TogglePin(id) => {
+                    let mut cfg = self.config.clone();
+                    let f = &mut cfg.launcher.favorites;
+                    if let Some(i) = f.iter().position(|x| x == &id) {
+                        f.remove(i);
+                    } else {
+                        f.push(id);
+                    }
+                    let _ = cfg.save();
+                    self.apply_config(cfg);
+                    if let Some(shell) = self.shell.as_mut()
+                        && let Some((_, r)) = shell.menu.as_mut()
+                    {
+                        r.dirty = true;
+                    }
+                }
             }
             self.needs_redraw = true;
         }

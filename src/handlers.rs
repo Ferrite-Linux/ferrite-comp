@@ -180,6 +180,7 @@ impl XdgShellHandler for Ferrite {
         self.space.map_element(window.clone(), (0, 0), true);
         self.unplaced.push(window.clone());
         self.windows.push(window.clone());
+        self.adopt_window(&window);
         self.focus_window(Some(window));
     }
 
@@ -520,3 +521,22 @@ impl WlrLayerShellHandler for Ferrite {
     }
 }
 delegate_layer_shell!(Ferrite);
+
+// HiDPI: fractional scales and viewports, for apps that support them.
+impl smithay::wayland::fractional_scale::FractionalScaleHandler for Ferrite {}
+smithay::delegate_fractional_scale!(Ferrite);
+smithay::delegate_viewporter!(Ferrite);
+
+// Games and remote desktops may ask for every key (Super included).
+impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandler for Ferrite {
+    fn keyboard_shortcuts_inhibit_state(
+        &mut self,
+    ) -> &mut smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState {
+        &mut self.shortcuts_inhibit_state
+    }
+
+    fn new_inhibitor(&mut self, inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor) {
+        inhibitor.activate();
+    }
+}
+smithay::delegate_keyboard_shortcuts_inhibit!(Ferrite);

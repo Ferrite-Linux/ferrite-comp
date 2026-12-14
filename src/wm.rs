@@ -102,6 +102,11 @@ pub struct WinState {
     pub last_loc: Option<Point<i32, Logical>>,
     /// Rendered titlebar and what it shows.
     pub titlebar: Option<(TitlebarKey, MemoryRenderBuffer)>,
+    pub workspace: usize,
+    /// Filling half the screen.
+    pub snapped: Option<crate::workspaces::Snap>,
+    /// When it opened, while its animation runs.
+    pub opened: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -340,6 +345,18 @@ impl Ferrite {
             } => {
                 let window = window.clone();
                 let delta = pos - *start_ptr;
+                let snapped = win_state(&window).borrow().snapped.is_some();
+                if snapped {
+                    if delta.x.abs() + delta.y.abs() < 10.0 {
+                        return;
+                    }
+                    let w = win_state(&window).borrow().restore.map(|r| r.size.w).unwrap_or(800);
+                    *start_loc = (pos.x as i32 - w / 2, pos.y as i32 + TITLEBAR / 2).into();
+                    *start_ptr = pos;
+                    let new_loc = *start_loc;
+                    self.unsnap(&window, Some(new_loc));
+                    return;
+                }
                 if is_maximized(&window) {
                     if delta.x.abs() + delta.y.abs() < 10.0 {
                         return;
@@ -359,6 +376,10 @@ impl Ferrite {
                     loc.y = loc.y.clamp(top, work.loc.y + work.size.h - 8);
                 }
                 self.map_window(&window, loc, true);
+                let preview = self.edge_target(pos).map(|(_, r)| r);
+                if preview != self.snap_preview {
+                    self.snap_preview = preview;
+                }
             }
             Grab::Resize {
                 window,
@@ -389,12 +410,23 @@ impl Ferrite {
     }
 
     pub fn end_grab(&mut self) {
-        if let Some(Grab::Resize { window, .. }) = self.grab.take()
-            && let Some(t) = window.toplevel()
-        {
-            t.with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
-            t.send_pending_configure();
+        let pos = self.seat.get_pointer().unwrap().current_location();
+        match self.grab.take() {
+            Some(Grab::Resize { window, .. }) => {
+                if let Some(t) = window.toplevel() {
+                    t.with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
+                    t.send_pending_configure();
+                }
+            }
+            Some(Grab::Move { window, .. }) if self.snap_preview.take().is_some() => match self.edge_target(pos) {
+                Some((Some(side), _)) => self.snap(&window, side),
+                Some((None, _)) => self.maximize(&window),
+                None => {}
+            },
+            Some(Grab::Move { .. }) => {}
+            None => {}
         }
+        self.needs_redraw = true;
     }
 
     /// Keep the top/left edge anchored while resizing from it.
@@ -425,6 +457,10 @@ impl Ferrite {
     }
 
     pub fn toggle_maximize(&mut self, window: &Window) {
+        if win_state(window).borrow().snapped.is_some() {
+            self.unsnap(window, None);
+            return;
+        }
         if is_maximized(window) {
             self.unmaximize(window, None);
         } else {
@@ -500,6 +536,12 @@ impl Ferrite {
 
     /// Bring a window back (from minimized) and focus it.
     pub fn activate(&mut self, window: &Window) {
+        let ws = win_state(window).borrow().workspace;
+        if ws != self.workspace {
+            self.ws_focus.resize(9, None);
+            self.ws_focus[ws] = Some(window.clone());
+            self.switch_workspace(ws);
+        }
         if let Some(i) = self.minimized.iter().position(|w| w == window) {
             self.minimized.remove(i);
             let loc = win_state(window)
@@ -534,7 +576,7 @@ impl Ferrite {
         let next = self
             .space
             .elements()
-            .find(|w| self.windows.contains(w))
+            .find(|w| self.windows.contains(w) && win_state(w).borrow().workspace == self.workspace)
             .cloned();
         if next.is_some() {
             self.focus_window(next);

@@ -113,6 +113,7 @@ impl XwmHandler for Ferrite {
         }
         let w = Window::new_x11_window(x.clone());
         self.windows.push(w.clone());
+        self.adopt_window(&w);
         self.space.map_element(w.clone(), x.geometry().loc, false);
         self.place(&w);
         self.focus_window(Some(w));
