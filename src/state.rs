@@ -138,6 +138,9 @@ pub struct Ferrite {
     pub night_overlay: Option<u32>,
     /// What an administrator allows this account.
     pub restrictions: Option<ferrite_sys::accounts::Restrictions>,
+    /// The staged update we already told the user about (and when we last looked).
+    pub update_told: Option<String>,
+    pub update_checked: Option<Instant>,
 }
 
 impl Ferrite {
@@ -245,6 +248,8 @@ impl Ferrite {
             night_applied: None,
             night_overlay: None,
             restrictions: None,
+            update_told: None,
+            update_checked: None,
         }
     }
 

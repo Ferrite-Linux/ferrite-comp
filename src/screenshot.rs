@@ -296,6 +296,21 @@ impl Ferrite {
         actions: Vec<(String, String, NoteAction)>,
         critical: bool,
     ) {
+        let timeout = if critical { None } else { Some(6000) };
+        self.internal_note_with(summary, body, icon, actions, timeout, critical);
+    }
+
+    /// Like [`Self::internal_note`], with the time on screen in ms (`None`:
+    /// stays until the user closes it).
+    pub fn internal_note_with(
+        &mut self,
+        summary: &str,
+        body: &str,
+        icon: &str,
+        actions: Vec<(String, String, NoteAction)>,
+        timeout: Option<u64>,
+        critical: bool,
+    ) {
         self.internal_note_id = self.internal_note_id.wrapping_add(1);
         let id = NOTE_BASE + (self.internal_note_id & 0x0FFF_FFFF);
         let labels = actions
@@ -313,7 +328,7 @@ impl Ferrite {
             summary: summary.into(),
             body: body.into(),
             actions: labels,
-            timeout: if critical { None } else { Some(6000) },
+            timeout,
             critical,
         };
         if let Some(shell) = self.shell.as_mut() {
@@ -332,6 +347,8 @@ impl Ferrite {
             return;
         };
         match actions.into_iter().find(|(k, _)| k == key).map(|(_, a)| a) {
+            // An empty command is a button that only closes the note.
+            Some(NoteAction::Run(cmd)) if cmd.is_empty() => {}
             Some(NoteAction::Run(cmd)) => crate::spawn(&cmd),
             Some(NoteAction::Eject(drive)) => self.sys(crate::sysstate::SysCmd::Eject(drive)),
             None => {}

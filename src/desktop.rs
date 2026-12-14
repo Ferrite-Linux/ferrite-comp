@@ -10,6 +10,52 @@ use crate::state::Ferrite;
 
 impl Ferrite {
     /// Called every loop iteration on the desktop.
+    /// ferrite-update.timer downloads updates in the background and leaves
+    /// the new version in /run/ferrite/update-ready; say so once, with a
+    /// button to restart into it.
+    fn tick_update_ready(&mut self) {
+        if self
+            .update_checked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.update_checked = Some(Instant::now());
+        let Ok(text) = std::fs::read_to_string("/run/ferrite/update-ready") else {
+            return;
+        };
+        let version = text.trim().to_string();
+        if self.update_told.as_deref() == Some(version.as_str()) {
+            return;
+        }
+        self.update_told = Some(version.clone());
+        let body = if version.is_empty() || version == "new" {
+            "A new version of Ferrite has been downloaded. Restart to start using it.".to_string()
+        } else {
+            format!("Ferrite {version} has been downloaded. Restart to start using it.")
+        };
+        // Stays up until answered: a 6-second toast is easy to miss.
+        self.internal_note_with(
+            "Updates are ready",
+            &body,
+            "ferrite-logo",
+            vec![
+                (
+                    "restart".into(),
+                    "Restart now".into(),
+                    crate::screenshot::NoteAction::Run("systemctl reboot".into()),
+                ),
+                (
+                    "later".into(),
+                    "Later".into(),
+                    crate::screenshot::NoteAction::Run(String::new()),
+                ),
+            ],
+            None,
+            false,
+        );
+    }
+
     pub fn tick_desktop(&mut self) {
         if let Some(shell) = self.shell.as_mut()
             && shell.tick()
@@ -28,6 +74,7 @@ impl Ferrite {
             // Once a second: schedules and limits.
             self.tick_night_light();
             self.tick_restrictions();
+            self.tick_update_ready();
         }
         if self.overview.is_some()
             || self
