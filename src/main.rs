@@ -16,6 +16,7 @@ mod handlers;
 mod input;
 mod notify;
 mod pam;
+mod screenshot;
 mod shell;
 mod state;
 mod udev;

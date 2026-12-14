@@ -22,7 +22,9 @@ use smithay::{
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            ImportDma,
+            Bind, ExportMem, ImportDma, Offscreen, TextureMapping,
+            damage::OutputDamageTracker,
+            gles::GlesTexture,
             element::{
                 AsRenderElements, Kind,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
@@ -43,7 +45,7 @@ use smithay::{
         wayland_server::backend::GlobalId,
     },
     render_elements,
-    utils::{DeviceFd, Logical, Point, Rectangle, Scale, Transform},
+    utils::{Buffer as BufferCoord, DeviceFd, Logical, Point, Rectangle, Scale, Size, Transform},
     wayland::shell::wlr_layer::Layer,
 };
 
@@ -541,6 +543,16 @@ impl Ferrite {
         }
         self.needs_redraw = false;
 
+        // A screenshot asked for: grab the screen as it is now (no pointer).
+        self.take_requested_screenshot();
+        if let crate::screenshot::Shot::Selecting(sel) = &mut self.shot
+            && sel.dirty
+            && let Some(shell) = self.shell.as_mut()
+        {
+            shell.paint_screenshot_overlay(sel);
+            sel.dirty = false;
+        }
+
         // Desktop: redraw the shell and titlebars that changed.
         let focused = self.focused_window();
         let mut panel_visible = false;
@@ -576,27 +588,25 @@ impl Ferrite {
         }
     }
 
-    fn render_head(
+    /// Everything on `output`, front to back. The pointer (and the
+    /// screenshot overlay) only when drawing for the screen.
+    fn head_elements(
         &mut self,
-        i: usize,
+        output: &Output,
         decorated: &[smithay::desktop::Window],
         panel_visible: bool,
-    ) {
+        with_cursor: bool,
+    ) -> Vec<FrameElement> {
         let locked = self.locked();
         let Some(udev) = self.udev.as_mut() else {
-            return;
+            return Vec::new();
         };
         let Udev {
-            renderer,
-            heads,
-            cursor,
-            ..
+            renderer, cursor, ..
         } = udev;
-        let head = &mut heads[i];
-        head.dirty = false;
-        let output = head.output.clone();
+        let output = output.clone();
         let Some(out_geo) = self.space.output_geometry(&output) else {
-            return;
+            return Vec::new();
         };
         let off = out_geo.loc;
         let scale = Scale::from(output.current_scale().fractional_scale());
@@ -644,7 +654,13 @@ impl Ferrite {
         };
 
         // Front to back.
-        if self.cursor_visible {
+        if let crate::screenshot::Shot::Selecting(sel) = &self.shot
+            && sel.output == out_geo
+            && with_cursor
+        {
+            elements.extend(memory(renderer, &sel.overlay, sel.output.loc, Kind::Unspecified));
+        }
+        if self.cursor_visible && with_cursor {
             let pos = self.seat.get_pointer().unwrap().current_location();
             if out_geo.to_f64().contains(pos) {
                 elements.extend(memory(
@@ -751,6 +767,30 @@ impl Ferrite {
             }
         }
 
+        elements
+    }
+
+    fn render_head(
+        &mut self,
+        i: usize,
+        decorated: &[smithay::desktop::Window],
+        panel_visible: bool,
+    ) {
+        let Some(output) = self.udev.as_ref().map(|u| u.heads[i].output.clone()) else {
+            return;
+        };
+        if self.space.output_geometry(&output).is_none() {
+            return;
+        }
+        let elements = self.head_elements(&output, decorated, panel_visible, true);
+        let Some(udev) = self.udev.as_mut() else {
+            return;
+        };
+        let Udev {
+            renderer, heads, ..
+        } = udev;
+        let head = &mut heads[i];
+        head.dirty = false;
         let bg = crate::BACKGROUND;
         match head
             .compositor
@@ -769,6 +809,51 @@ impl Ferrite {
             }
             Err(e) => tracing::warn!("render: {e:?}"),
         }
+    }
+
+    /// The screen of `output` as straight RGBA (no pointer): (pixels, w, h).
+    pub fn capture_output(&mut self, output: &Output) -> Option<(Vec<u8>, i32, i32)> {
+        let decorated: Vec<_> = self
+            .space
+            .elements()
+            .filter(|w| self.has_ssd(w))
+            .cloned()
+            .collect();
+        let panel_visible =
+            self.shell.is_some() && !self.focused_window().is_some_and(|w| wm::is_fullscreen(&w));
+        let elements = self.head_elements(output, &decorated, panel_visible, false);
+        let size = output.current_mode()?.size;
+        let scale = Scale::from(output.current_scale().fractional_scale());
+        let renderer = &mut self.udev.as_mut()?.renderer;
+        let buf_size: Size<i32, BufferCoord> = (size.w, size.h).into();
+        let mut tex: GlesTexture = renderer
+            .create_buffer(Fourcc::Abgr8888, buf_size)
+            .map_err(|e| tracing::warn!("screenshot buffer: {e:?}"))
+            .ok()?;
+        let mut fb = renderer.bind(&mut tex).ok()?;
+        let mut damage = OutputDamageTracker::new(size, scale, Transform::Normal);
+        damage
+            .render_output(renderer, &mut fb, 0, &elements, crate::BACKGROUND)
+            .map_err(|e| tracing::warn!("screenshot render: {e:?}"))
+            .ok()?;
+        let mapping = renderer
+            .copy_framebuffer(&fb, Rectangle::from_size(buf_size), Fourcc::Abgr8888)
+            .map_err(|e| tracing::warn!("screenshot read: {e:?}"))
+            .ok()?;
+        let flipped = mapping.flipped();
+        let data = renderer.map_texture(&mapping).ok()?;
+        let (w, h) = (size.w, size.h);
+        let row = (w * 4) as usize;
+        let mut out = Vec::with_capacity(row * h as usize);
+        for y in 0..h as usize {
+            let src = if flipped { h as usize - 1 - y } else { y };
+            out.extend_from_slice(&data[src * row..(src + 1) * row]);
+        }
+        // The screen is opaque, whatever the alpha channel says.
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Some((out, w, h))
     }
 
     /// Re-render titlebars whose content changed.

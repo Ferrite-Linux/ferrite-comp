@@ -54,6 +54,8 @@ enum Action {
     Minimize,
     Cycle,
     Lock,
+    /// Print (false) or Shift+Print (true).
+    Screenshot(bool),
     /// Swallowed (went to the shell).
     None,
 }
@@ -182,6 +184,20 @@ impl Ferrite {
                     }
                     state.logo_alone = is_logo;
                 }
+                // Picking a screenshot area: Esc cancels, Enter takes it all.
+                if state.selecting_screenshot() {
+                    if pressed {
+                        match sym {
+                            keysyms::KEY_Escape => state.finish_screenshot(false),
+                            keysyms::KEY_Return | keysyms::KEY_KP_Enter => state.finish_screenshot(true),
+                            _ => {}
+                        }
+                    }
+                    return FilterResult::Intercept(Action::None);
+                }
+                if pressed && sym == keysyms::KEY_Print && !state.locked() {
+                    return FilterResult::Intercept(Action::Screenshot(mods.shift));
+                }
                 let Some(shell) = state.shell.as_mut() else {
                     return FilterResult::Forward;
                 };
@@ -279,6 +295,7 @@ impl Ferrite {
             }
             Some(Action::Cycle) => self.cycle_focus(),
             Some(Action::Lock) => self.lock(),
+            Some(Action::Screenshot(region)) => self.request_screenshot(region),
             Some(Action::None) | None => {}
         }
         if handled {
@@ -288,7 +305,7 @@ impl Ferrite {
 
     /// Where pointer events go: nowhere over the shell, titlebars and during grabs.
     fn pointer_focus(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if self.locked() {
+        if self.locked() || self.selecting_screenshot() {
             return None;
         }
         if self.grab.is_some() || self.shell.as_ref().is_some_and(|s| s.contains(pos)) {
@@ -299,6 +316,7 @@ impl Ferrite {
 
     fn pointer_moved(&mut self, pos: Point<f64, Logical>, time: u32) {
         let pointer = self.seat.get_pointer().unwrap();
+        self.screenshot_motion(pos);
         if self.grab.is_some() {
             self.grab_motion(pos);
         }
@@ -326,6 +344,15 @@ impl Ferrite {
 
     /// Returns whether the client under the pointer should get the button.
     fn on_button(&mut self, button: u32, pressed: bool) -> bool {
+        if self.selecting_screenshot() {
+            if button == 0x110 {
+                self.screenshot_button(pressed);
+            } else if pressed {
+                // Right-click cancels.
+                self.finish_screenshot(false);
+            }
+            return false;
+        }
         let pos = self.seat.get_pointer().unwrap().current_location();
         if !self.desktop() {
             if pressed {
@@ -433,6 +460,12 @@ impl Ferrite {
                 }
                 ShellAction::Lock => self.lock(),
                 ShellAction::Unlocked => self.unlocked(),
+                ShellAction::NoteGone(id, _) if id >= crate::screenshot::NOTE_BASE => {
+                    self.note_files.remove(&id);
+                }
+                ShellAction::NoteInvoked(id, key) if id >= crate::screenshot::NOTE_BASE => {
+                    self.internal_note_action(id, &key);
+                }
                 ShellAction::NoteGone(id, why) => {
                     if let Some(bus) = self.notify_bus.as_ref() {
                         bus.closed(id, why);

@@ -11,6 +11,7 @@ ferrite-ui = { path = "../ferrite-ui", default-features = false }
 ferrite-config = { path = "../ferrite-config" }
 zbus = "5"
 tiny-skia = "0.12"
+png = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

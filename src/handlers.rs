@@ -134,7 +134,23 @@ impl SeatHandler for Ferrite {
 delegate_seat!(Ferrite);
 
 impl SelectionHandler for Ferrite {
-    type SelectionUserData = ();
+    /// The compositor's own clipboard content (a screenshot's PNG).
+    type SelectionUserData = Option<std::sync::Arc<Vec<u8>>>;
+
+    fn send_selection(
+        &mut self,
+        _ty: smithay::wayland::selection::SelectionTarget,
+        mime_type: String,
+        fd: std::os::fd::OwnedFd,
+        _seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        if mime_type == "image/png"
+            && let Some(png) = user_data
+        {
+            crate::screenshot::send_png(png.clone(), fd);
+        }
+    }
 }
 impl DataDeviceHandler for Ferrite {
     fn data_device_state(&self) -> &DataDeviceState {

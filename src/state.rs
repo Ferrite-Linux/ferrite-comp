@@ -105,6 +105,12 @@ pub struct Ferrite {
     pub logo_alone: bool,
     /// Last titlebar click, for double-click to maximize.
     pub last_titlebar_click: Option<(Window, Instant)>,
+    /// A screenshot being taken (see screenshot.rs).
+    pub shot: crate::screenshot::Shot,
+    /// Counter for the compositor's own notifications.
+    pub internal_note_id: u32,
+    /// Files our own notifications open when clicked.
+    pub note_files: std::collections::HashMap<u32, std::path::PathBuf>,
 }
 
 impl Ferrite {
@@ -185,6 +191,9 @@ impl Ferrite {
             shell_pressed: false,
             logo_alone: false,
             last_titlebar_click: None,
+            shot: Default::default(),
+            internal_note_id: 0,
+            note_files: Default::default(),
         }
     }
 

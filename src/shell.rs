@@ -187,6 +187,11 @@ impl Clicks {
     }
 }
 
+/// An all-transparent buffer, filled in later.
+pub fn blank_buffer(w: i32, h: i32) -> MemoryRenderBuffer {
+    buffer_from(&vec![0u8; (w.max(1) * h.max(1) * 4) as usize], w.max(1), h.max(1))
+}
+
 fn buffer_from(pixels: &[u8], w: i32, h: i32) -> MemoryRenderBuffer {
     // tiny-skia's RGBA bytes are DRM's ABGR8888 (little-endian).
     MemoryRenderBuffer::from_slice(pixels, Fourcc::Abgr8888, (w, h), 1, Transform::Normal, None)
@@ -392,6 +397,63 @@ impl Shell {
     }
 
     // ---------- notifications ----------
+
+    /// The frozen screen while picking a screenshot area: dimmed, with the
+    /// picked area clear, outlined and measured, and a hint at the top.
+    pub fn paint_screenshot_overlay(&mut self, sel: &mut crate::screenshot::Selecting) {
+        let (w, h) = (sel.w, sel.h);
+        let mut pixels = sel.pixels.clone();
+        let area = sel.area();
+        let theme = self.theme.clone();
+        let s = w as f32 / sel.output.size.w.max(1) as f32;
+        paint(
+            &mut pixels,
+            w as u32,
+            h as u32,
+            &mut self.text,
+            &Input::default(),
+            &mut UiMemory::default(),
+            &theme,
+            Color::rgb(0, 0, 0).with_alpha(0),
+            |ui| {
+                // `paint` cleared to transparent: put the frozen screen back.
+                let img = Image::from_rgba(w as u32, h as u32, sel.pixels.clone());
+                ui.image(&img, Rect::new(0.0, 0.0, w as f32, h as f32));
+                let dim = Color::rgb(0, 0, 0).with_alpha(120);
+                let full = Rect::new(0.0, 0.0, w as f32, h as f32);
+                match area {
+                    Some(a) => {
+                        let r = Rect::new(a.loc.x as f32 * s, a.loc.y as f32 * s, a.size.w as f32 * s, a.size.h as f32 * s);
+                        ui.fill(Rect::new(0.0, 0.0, full.w, r.y), 0.0, dim);
+                        ui.fill(Rect::new(0.0, r.bottom(), full.w, full.h - r.bottom()), 0.0, dim);
+                        ui.fill(Rect::new(0.0, r.y, r.x, r.h), 0.0, dim);
+                        ui.fill(Rect::new(r.right(), r.y, full.w - r.right(), r.h), 0.0, dim);
+                        ui.stroke(r, 0.0, 2.0, theme.accent);
+                        let label = format!("{} × {}", a.size.w, a.size.h);
+                        let (lw, _) = ui.measure(&label, text::SMALL, FontWeight::Semibold);
+                        let below = r.bottom() + 34.0 < full.h;
+                        let pill = Rect::new(
+                            (r.x + (r.w - lw) / 2.0 - 10.0).clamp(4.0, full.w - lw - 24.0),
+                            if below { r.bottom() + 8.0 } else { r.y - 32.0 }.max(4.0),
+                            lw + 20.0,
+                            24.0,
+                        );
+                        ui.fill(pill, 12.0, theme.surface);
+                        ui.text_center(&label, pill, text::SMALL, FontWeight::Semibold, theme.text);
+                    }
+                    None => ui.fill(full, 0.0, dim),
+                }
+                let hint = "Drag to pick an area · Click for the whole screen · Esc to cancel";
+                let (hw, _) = ui.measure(hint, text::SMALL, FontWeight::Medium);
+                let r = Rect::new((full.w - hw) / 2.0 - 16.0, 20.0, hw + 32.0, 34.0);
+                ui.fill(r, 17.0, theme.surface);
+                ui.stroke(r, 17.0, 1.0, theme.border);
+                ui.text_center(hint, r, text::SMALL, FontWeight::Medium, theme.text);
+            },
+        );
+        // tiny-skia drew premultiplied; everything here is opaque, so it's the same.
+        sel.overlay = buffer_from(&pixels, w, h);
+    }
 
     pub fn notify(&mut self, note: Note) {
         if let Some(t) = self.toasts.iter_mut().find(|t| t.note.id == note.id) {
