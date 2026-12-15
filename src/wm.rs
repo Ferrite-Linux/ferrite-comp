@@ -163,6 +163,22 @@ pub fn app_id(w: &Window) -> String {
     .unwrap_or_default()
 }
 
+/// `loc` moved as little as possible for a window of `size` (under a
+/// titlebar `tb` high) to be inside `work`; its titlebar always is.
+fn on_screen(
+    loc: Point<i32, Logical>,
+    size: Size<i32, Logical>,
+    tb: i32,
+    work: Rectangle<i32, Logical>,
+) -> Point<i32, Logical> {
+    let (left, top) = (work.loc.x, work.loc.y + tb);
+    (
+        loc.x.min(left + work.size.w - size.w).max(left),
+        loc.y.min(work.loc.y + work.size.h - size.h).max(top),
+    )
+        .into()
+}
+
 pub fn is_maximized(w: &Window) -> bool {
     if let Some(x) = w.x11_surface() {
         return x.is_maximized();
@@ -462,6 +478,39 @@ impl Ferrite {
         self.map_window(window, loc, false);
     }
 
+    /// A window that made itself a good deal bigger (Media going from music
+    /// to a video) moves back onto the screen if it now hangs over an edge.
+    pub fn keep_grown_window_on_screen(&mut self, window: &Window, before: Size<i32, Logical>) {
+        let size = window.geometry().size;
+        let grew = size.w - before.w > 64 || size.h - before.h > 64;
+        let ours = self.grab.as_ref().is_some_and(|g| g.window() == window)
+            || window
+                .toplevel()
+                .is_none_or(|t| t.with_pending_state(|s| s.size) == Some(size));
+        if before.w <= 0
+            || !grew
+            || ours
+            || !self.desktop()
+            || self.unplaced.contains(window)
+            || is_maximized(window)
+            || is_fullscreen(window)
+            || win_state(window).borrow().snapped.is_some()
+        {
+            return;
+        }
+        let Some(loc) = self.space.element_location(window) else {
+            return;
+        };
+        let Some(work) = self.work_area_at(loc.to_f64()) else {
+            return;
+        };
+        let tb = if self.has_ssd(window) { TITLEBAR } else { 0 };
+        let to = on_screen(loc, size, tb, work);
+        if to != loc {
+            self.map_window(window, to, false);
+        }
+    }
+
     pub fn toggle_maximize(&mut self, window: &Window) {
         if win_state(window).borrow().snapped.is_some() {
             self.unsnap(window, None);
@@ -621,5 +670,23 @@ impl Ferrite {
         if self.hover.as_ref().is_some_and(|(w, _)| w == window) {
             self.hover = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grown_windows_come_back() {
+        let work = Rectangle::new((0, 0).into(), (1280, 752).into());
+        let at = |x: i32, y: i32, w: i32, h: i32| {
+            let p = on_screen((x, y).into(), (w, h).into(), 36, work);
+            (p.x, p.y)
+        };
+        assert_eq!(at(480, 144, 960, 600), (320, 144)); // over the right edge
+        assert_eq!(at(100, 300, 960, 600), (100, 152)); // over the bottom
+        assert_eq!(at(100, 100, 320, 500), (100, 100)); // fits
+        assert_eq!(at(50, 80, 2000, 900), (0, 36)); // too big: titlebar stays
     }
 }

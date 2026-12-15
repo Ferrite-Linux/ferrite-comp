@@ -81,9 +81,12 @@ impl CompositorHandler for Ferrite {
                 .find(|w| w.wl_surface().is_some_and(|s| *s == root))
                 .cloned();
             if let Some(window) = found {
+                let before = window.geometry().size;
                 window.on_commit();
                 if window.is_x11() {
                     self.resize_commit(&window);
+                } else {
+                    self.keep_grown_window_on_screen(&window, before);
                 }
             }
         }
