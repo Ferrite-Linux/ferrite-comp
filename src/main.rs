@@ -183,7 +183,8 @@ fn main() {
         // Let D-Bus activated and systemd --user services find the display.
         spawn(
             "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
-             XDG_SESSION_TYPE XDG_SESSION_DESKTOP 2>/dev/null",
+             XDG_SESSION_TYPE XDG_SESSION_DESKTOP 2>/dev/null; \
+             systemctl --user start ferrite-session.target",
         );
         // The polkit agent (password prompts for admin actions); started
         // again if it ever stops.
@@ -224,4 +225,11 @@ fn main() {
             }
         })
         .expect("event loop");
+    if desktop {
+        // Stops graphical-session.target and the services bound to it
+        // (the portals), so the next login starts them fresh.
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", "ferrite-session.target"])
+            .status();
+    }
 }

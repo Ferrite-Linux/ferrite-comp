@@ -193,10 +193,10 @@ impl XdgShellHandler for Ferrite {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        if self.desktop() {
-            // Until the client says otherwise (xdg-decoration), we draw the titlebar.
-            surface.with_pending_state(|s| s.decoration_mode = Some(DecorationMode::ServerSide));
-        }
+        // No titlebar unless the client asks for one through xdg-decoration
+        // (Ferrite's apps, Qt, most terminals do). GTK apps never use that
+        // protocol and draw their own header bar; a second one on top of it
+        // would show two titlebars.
         let window = Window::new_wayland_window(surface);
         self.space.map_element(window.clone(), (0, 0), true);
         self.unplaced.push(window.clone());
