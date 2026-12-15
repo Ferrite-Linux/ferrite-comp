@@ -747,8 +747,9 @@ impl Ferrite {
                     }
                 }
                 ShellAction::LogOut => self.loop_signal.stop(),
-                ShellAction::Restart => crate::spawn("systemctl reboot"),
-                ShellAction::PowerOff => crate::spawn("systemctl poweroff"),
+                // A downloaded update is installed first (`ferrite restart`).
+                ShellAction::Restart => self.power_off(false),
+                ShellAction::PowerOff => self.power_off(true),
                 ShellAction::Suspend => {
                     self.lock();
                     crate::spawn("systemctl suspend");

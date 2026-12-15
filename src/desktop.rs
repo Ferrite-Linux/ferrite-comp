@@ -30,9 +30,10 @@ impl Ferrite {
         }
         self.update_told = Some(version.clone());
         let body = if version.is_empty() || version == "new" {
-            "A new version of Ferrite has been downloaded. Restart to start using it.".to_string()
+            "A new version of Ferrite has been downloaded. It's installed when you restart."
+                .to_string()
         } else {
-            format!("Ferrite {version} has been downloaded. Restart to start using it.")
+            format!("Ferrite {version} has been downloaded. It's installed when you restart.")
         };
         // Stays up until answered: a 6-second toast is easy to miss.
         self.internal_note_with(
@@ -43,7 +44,7 @@ impl Ferrite {
                 (
                     "restart".into(),
                     "Restart now".into(),
-                    crate::screenshot::NoteAction::Run("systemctl reboot".into()),
+                    crate::screenshot::NoteAction::Run("ferrite restart".into()),
                 ),
                 (
                     "later".into(),
@@ -54,6 +55,32 @@ impl Ferrite {
             None,
             false,
         );
+    }
+
+    /// Restart or shut down. With an update downloaded, `ferrite restart`
+    /// installs it first, which takes a little while: say so, since the
+    /// screen would otherwise just sit there.
+    pub fn power_off(&mut self, shutdown: bool) {
+        let update = std::path::Path::new("/run/ferrite/update-ready").exists();
+        if update {
+            self.internal_note_with(
+                "Installing the update",
+                if shutdown {
+                    "Ferrite shuts down when it's done. Keep the computer plugged in."
+                } else {
+                    "Ferrite restarts when it's done. Keep the computer plugged in."
+                },
+                "ferrite-logo",
+                Vec::new(),
+                None,
+                true,
+            );
+        }
+        crate::spawn(if shutdown {
+            "ferrite restart --shutdown || systemctl poweroff"
+        } else {
+            "ferrite restart || systemctl reboot"
+        });
     }
 
     pub fn tick_desktop(&mut self) {
