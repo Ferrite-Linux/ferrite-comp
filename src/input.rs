@@ -305,6 +305,18 @@ impl Ferrite {
                         keysyms::KEY_Escape => Some(Key::Escape),
                         keysyms::KEY_Up => Some(Key::Up),
                         keysyms::KEY_Down => Some(Key::Down),
+                        keysyms::KEY_Left => Some(Key::Left),
+                        keysyms::KEY_Right => Some(Key::Right),
+                        keysyms::KEY_Home => Some(Key::Home),
+                        keysyms::KEY_End => Some(Key::End),
+                        // Ctrl+A/C/X/V in the launcher search and lock screen.
+                        _ if mods.ctrl && !mods.alt && !mods.logo => {
+                            xkb::keysym_to_utf8(xkb::Keysym::new(base))
+                                .chars()
+                                .next()
+                                .filter(|c| c.is_ascii_alphabetic())
+                                .map(|c| Key::Ctrl(c.to_ascii_lowercase()))
+                        }
                         _ => None,
                     };
                     let text: String = if key.is_none() && !mods.ctrl && !mods.alt && !mods.logo {
