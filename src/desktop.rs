@@ -185,6 +185,10 @@ impl Ferrite {
     }
 
     pub fn lock(&mut self) {
+        // A recording ends before the lock screen shows, not with it.
+        if self.shell.as_ref().is_some_and(|s| s.lock.is_none()) {
+            self.stop_recording();
+        }
         let Some(shell) = self.shell.as_mut() else {
             return;
         };

@@ -351,6 +351,7 @@ impl Ferrite {
             Some(NoteAction::Run(cmd)) if cmd.is_empty() => {}
             Some(NoteAction::Run(cmd)) => crate::spawn(&cmd),
             Some(NoteAction::Eject(drive)) => self.sys(crate::sysstate::SysCmd::Eject(drive)),
+            Some(NoteAction::StopRecording) => self.stop_recording(),
             None => {}
         }
     }
@@ -361,6 +362,7 @@ impl Ferrite {
 pub enum NoteAction {
     Run(String),
     Eject(String),
+    StopRecording,
 }
 
 pub fn shell_quote(s: &str) -> String {

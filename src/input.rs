@@ -173,6 +173,14 @@ impl Ferrite {
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
+            InputEvent::GestureSwipeBegin { event } => self.on_swipe_begin::<I>(event),
+            InputEvent::GestureSwipeUpdate { event } => self.on_swipe_update::<I>(event),
+            InputEvent::GestureSwipeEnd { event } => self.on_swipe_end::<I>(event),
+            InputEvent::GesturePinchBegin { event } => self.on_pinch_begin::<I>(event),
+            InputEvent::GesturePinchUpdate { event } => self.on_pinch_update::<I>(event),
+            InputEvent::GesturePinchEnd { event } => self.on_pinch_end::<I>(event),
+            InputEvent::GestureHoldBegin { event } => self.on_hold_begin::<I>(event),
+            InputEvent::GestureHoldEnd { event } => self.on_hold_end::<I>(event),
             _ => {}
         }
     }
@@ -418,6 +426,7 @@ impl Ferrite {
             "lock" => self.lock(),
             "screenshot" => self.request_screenshot(false),
             "screenshot-area" => self.request_screenshot(true),
+            "record" => self.toggle_recording(),
             "workspace-next" => self.switch_workspace(self.workspace + 1),
             "workspace-prev" => {
                 if self.workspace > 0 {

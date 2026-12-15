@@ -66,6 +66,10 @@ pub struct Ferrite {
     pub xwayland_shell_state: XWaylandShellState,
     pub fractional_scale_state: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     pub viewporter_state: smithay::wayland::viewporter::ViewporterState,
+    /// Pinch and swipe gestures for apps (zooming in Firefox, Images…).
+    pub pointer_gestures_state: smithay::wayland::pointer_gestures::PointerGesturesState,
+    /// A three- or four-finger swipe in progress (see gestures.rs).
+    pub swipe: Option<crate::gestures::Swipe>,
     pub shortcuts_inhibit_state:
         smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
     pub seat: Seat<Self>,
@@ -111,6 +115,8 @@ pub struct Ferrite {
     pub last_titlebar_click: Option<(Window, Instant)>,
     /// A screenshot being taken (see screenshot.rs).
     pub shot: crate::screenshot::Shot,
+    /// The screen being recorded (see recording.rs).
+    pub recording: Option<crate::recording::Recording>,
     /// Counter for the compositor's own notifications.
     pub internal_note_id: u32,
     /// What clicking our own notifications does, by id and action key.
@@ -172,6 +178,8 @@ impl Ferrite {
         let fractional_scale_state =
             smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Self>(&dh);
         let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
+        let pointer_gestures_state =
+            smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&dh);
         let shortcuts_inhibit_state =
             smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Self>(
                 &dh,
@@ -211,6 +219,8 @@ impl Ferrite {
             xwayland_shell_state,
             fractional_scale_state,
             viewporter_state,
+            pointer_gestures_state,
+            swipe: None,
             shortcuts_inhibit_state,
             seat,
             xwm: None,
@@ -233,6 +243,7 @@ impl Ferrite {
             logo_alone: false,
             last_titlebar_click: None,
             shot: Default::default(),
+            recording: None,
             internal_note_id: 0,
             note_actions: Default::default(),
             sys: None,

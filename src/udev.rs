@@ -596,6 +596,8 @@ impl Ferrite {
 
         // A screenshot asked for: grab the screen as it is now (no pointer).
         self.take_requested_screenshot();
+        // Recording: the encoder gets the screen as it is now.
+        self.record_frame();
         if let crate::screenshot::Shot::Selecting(sel) = &mut self.shot
             && sel.dirty
             && let Some(shell) = self.shell.as_mut()
@@ -1064,6 +1066,16 @@ impl Ferrite {
 
     /// The screen of `output` as straight RGBA (no pointer): (pixels, w, h).
     pub fn capture_output(&mut self, output: &Output) -> Option<(Vec<u8>, i32, i32)> {
+        self.capture_output_with(output, false)
+    }
+
+    /// Like [`Self::capture_output`]; `with_cursor` draws the pointer too
+    /// (screen recordings).
+    pub fn capture_output_with(
+        &mut self,
+        output: &Output,
+        with_cursor: bool,
+    ) -> Option<(Vec<u8>, i32, i32)> {
         let decorated: Vec<_> = self
             .space
             .elements()
@@ -1072,7 +1084,7 @@ impl Ferrite {
             .collect();
         let panel_visible =
             self.shell.is_some() && !self.focused_window().is_some_and(|w| wm::is_fullscreen(&w));
-        let elements = self.head_elements(output, &decorated, panel_visible, false);
+        let elements = self.head_elements(output, &decorated, panel_visible, with_cursor);
         let size = output
             .current_transform()
             .transform_size(output.current_mode()?.size);
@@ -1093,13 +1105,16 @@ impl Ferrite {
             .copy_framebuffer(&fb, Rectangle::from_size(buf_size), Fourcc::Abgr8888)
             .map_err(|e| tracing::warn!("screenshot read: {e:?}"))
             .ok()?;
-        let flipped = mapping.flipped();
+        // Read back from a texture the rows come bottom row first (GL's
+        // origin), while the mapping says it isn't flipped: screenshots
+        // and recordings came out upside down.
+        let bottom_up = !mapping.flipped();
         let data = renderer.map_texture(&mapping).ok()?;
         let (w, h) = (size.w, size.h);
         let row = (w * 4) as usize;
         let mut out = Vec::with_capacity(row * h as usize);
         for y in 0..h as usize {
-            let src = if flipped { h as usize - 1 - y } else { y };
+            let src = if bottom_up { h as usize - 1 - y } else { y };
             out.extend_from_slice(&data[src * row..(src + 1) * row]);
         }
         // The screen is opaque, whatever the alpha channel says.

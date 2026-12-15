@@ -547,6 +547,7 @@ delegate_layer_shell!(Ferrite);
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for Ferrite {}
 smithay::delegate_fractional_scale!(Ferrite);
 smithay::delegate_viewporter!(Ferrite);
+smithay::delegate_pointer_gestures!(Ferrite);
 
 // Games and remote desktops may ask for every key (Super included).
 impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandler for Ferrite {

@@ -12,12 +12,14 @@
 
 mod apps;
 mod desktop;
+mod gestures;
 mod handlers;
 mod input;
 mod keys;
 mod notify;
 mod pam;
 mod quick;
+mod recording;
 mod screenshot;
 mod shell;
 mod speech;
