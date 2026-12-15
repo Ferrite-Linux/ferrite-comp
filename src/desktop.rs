@@ -76,13 +76,7 @@ impl Ferrite {
             self.tick_restrictions();
             self.tick_update_ready();
         }
-        if self.overview.is_some()
-            || self.shell.as_mut().is_some_and(|s| s.animating())
-            || self
-                .windows
-                .iter()
-                .any(|w| crate::wm::win_state(w).borrow().opened.is_some())
-        {
+        if self.overview.is_some() || self.shell.as_mut().is_some_and(|s| s.animating()) {
             self.needs_redraw = true;
         }
         let idle = self.config.lock.idle_minutes;

@@ -214,6 +214,15 @@ fn main() {
             if state.desktop() {
                 state.tick_desktop();
             }
+            // A window is opening (desktop or kiosk, e.g. the installer):
+            // keep drawing until its animation ends.
+            if state
+                .windows
+                .iter()
+                .any(|w| wm::win_state(w).borrow().opened.is_some())
+            {
+                state.needs_redraw = true;
+            }
             state.popups.cleanup();
             state.render_if_needed();
             let _ = display_handle.flush_clients();
