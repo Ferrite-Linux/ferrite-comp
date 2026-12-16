@@ -182,6 +182,13 @@ fn main() {
         tray::start(&mut state);
         state.load_restrictions();
         state.tick_night_light();
+        if state.restrictions.is_none()
+            && !ferrite_config::Config::path()
+                .with_file_name("welcomed")
+                .exists()
+        {
+            spawn("ferrite-settings welcome");
+        }
         // Let D-Bus activated and systemd --user services find the display.
         spawn(
             "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \

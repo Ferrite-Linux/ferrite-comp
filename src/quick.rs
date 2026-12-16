@@ -22,6 +22,9 @@ const TILE_H: f32 = 58.0;
 pub fn quick_height(s: &SysStatus) -> i32 {
     let mut h =
         PAD * 2.0 + 36.0 + space::M + 44.0 + space::M + 3.0 * (TILE_H + space::S) - space::S;
+    if s.playback.is_some() {
+        h += 44.;
+    }
     if s.brightness.is_some() {
         h += 44.0;
     }
@@ -257,6 +260,33 @@ pub fn draw_quick(
     }
     y += 36.0 + space::M;
 
+    if let Some((title, paused)) = &s.playback {
+        ui.text_in(
+            title,
+            Rect::new(x, y, w - 2. * PAD - 126., 36.),
+            text::BODY,
+            FontWeight::Medium,
+            t.text,
+            false,
+        );
+        for (i, (method, glyph)) in [
+            ("Previous", Glyph::SkipBack),
+            (
+                "PlayPause",
+                if *paused { Glyph::Play } else { Glyph::Pause },
+            ),
+            ("Next", Glyph::SkipForward),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button = Rect::new(w - PAD - 116. + 40. * i as f32, y, 36., 36.);
+            if round_button(ui, clicks, button, glyph, i == 1) {
+                actions.push(Action::Sys(SysCmd::NativeMedia(method)));
+            }
+        }
+        y += 44.;
+    }
     // Volume.
     let vol = s.volume;
     if round_button(

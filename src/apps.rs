@@ -13,6 +13,7 @@ pub struct AppEntry {
     pub icon: String,
     /// `StartupWMClass=`: matches the window's app_id.
     pub wm_class: String,
+    pub setting: Option<&'static str>,
     exec: String,
     terminal: bool,
 }
@@ -26,13 +27,51 @@ impl AppEntry {
             comment: comment.into(),
             icon: icon.into(),
             wm_class: String::new(),
+            setting: None,
             exec: "true".into(),
             terminal: false,
         }
     }
 
+    pub fn recent_file(name: &str, path: &str) -> Self {
+        let mut entry = Self::demo(name, "Recent file", "text-x-generic");
+        entry.id = String::new();
+        // This is a literal shell-quoted argument, not a desktop Exec line.
+        entry.exec = format!("xdg-open {}", crate::screenshot::shell_quote(path));
+        entry
+    }
+
+    /// Only fixed catalogue targets become commands, never the typed query.
+    pub fn destination(&self, d: &ferrite_ui::search::Destination) -> Self {
+        let mut entry = self.clone();
+        entry.name = d.label.into();
+        if d.software() {
+            entry.comment = "Osmium  ›  Find alternatives".into();
+            entry.exec = format!(
+                "osmium --search {}",
+                crate::screenshot::shell_quote(d.label)
+            );
+        } else {
+            entry.setting = Some(d.page);
+            entry.comment = format!(
+                "Settings  ›  {}",
+                ferrite_ui::search::page_details(d.page).0
+            );
+            entry.exec = format!(
+                "ferrite-settings {} --focus {}",
+                d.page,
+                crate::screenshot::shell_quote(d.label)
+            );
+        }
+        entry.terminal = false;
+        entry
+    }
+
     /// Shell command line that starts the app.
     pub fn command(&self) -> String {
+        if self.id.is_empty() {
+            return self.exec.clone();
+        }
         let exec = strip_field_codes(&self.exec);
         if self.terminal {
             // Own app_id and title, so the window gets this app's icon and name.
@@ -124,6 +163,7 @@ pub fn parse(id: &str, text: &str) -> Option<AppEntry> {
         return None;
     }
     Some(AppEntry {
+        setting: None,
         id: id.to_string(),
         name: kv.get("Name")?.to_string(),
         comment: kv
@@ -177,6 +217,30 @@ fn strip_field_codes(exec: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_opens_fixed_targets() {
+        let app = AppEntry::demo("Settings", "", "");
+        for (query, cmd) in [
+            (
+                "make computer faster",
+                "ferrite-settings power --focus 'Power mode'",
+            ),
+            ("Photoshop", "osmium --search 'Photo editors'"),
+        ] {
+            let result = ferrite_ui::search::find(query);
+            assert_eq!(app.destination(result[0]).command(), cmd);
+        }
+    }
+
+    #[test]
+    fn recent_paths_are_literal() {
+        let path = "/home/me/100%  live.mp3";
+        assert_eq!(
+            AppEntry::recent_file("song", path).command(),
+            format!("xdg-open {}", crate::screenshot::shell_quote(path))
+        );
+    }
 
     #[test]
     fn parses_and_strips() {

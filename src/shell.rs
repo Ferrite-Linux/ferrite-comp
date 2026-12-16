@@ -277,6 +277,8 @@ pub struct Shell {
     /// One per output.
     pub wallpapers: Vec<(Rectangle<i32, Logical>, MemoryRenderBuffer)>,
     wallpaper_name: String,
+    daylight: bool,
+    layout: ferrite_config::PanelLayout,
     /// The primary output (panel, menus, toasts, lock screen).
     primary: Rectangle<i32, Logical>,
     apps: Vec<AppEntry>,
@@ -384,6 +386,8 @@ impl Shell {
             animate: true,
             wallpapers: Vec::new(),
             wallpaper_name: String::new(),
+            daylight: false,
+            layout: Default::default(),
             primary: Rectangle::default(),
             apps: apps::load(),
             query: String::new(),
@@ -429,13 +433,14 @@ impl Shell {
             (false, true) => "%-I:%M:%S %p",
         }
         .into();
-        if self.wallpaper_name != a.wallpaper {
-            self.wallpaper_name = a.wallpaper.clone();
-            let name = self.wallpaper_name.clone();
-            for (r, buf) in self.wallpapers.iter_mut() {
-                *buf = wallpaper(r.size.w, r.size.h, &name);
-            }
-        }
+        self.layout = a.panel_layout;
+        self.daylight = a.dynamic_wallpaper;
+        let name = if self.daylight {
+            ferrite_config::daylight_wallpaper(chrono::Timelike::hour(&chrono::Local::now()))
+        } else {
+            &a.wallpaper
+        };
+        self.set_wallpaper(name);
         self.panel.dirty = true;
         if let Some((_, r)) = self.menu.as_mut() {
             r.dirty = true;
@@ -888,11 +893,27 @@ impl Shell {
         }
     }
 
+    fn set_wallpaper(&mut self, name: &str) -> bool {
+        if self.wallpaper_name == name {
+            return false;
+        }
+        self.wallpaper_name = name.into();
+        for (r, buf) in &mut self.wallpapers {
+            *buf = wallpaper(r.size.w, r.size.h, name);
+        }
+        true
+    }
+
     /// Clock, toast timeouts, password check. True if something needs a redraw.
     pub fn tick(&mut self) -> bool {
         let mut redraw = false;
         let now = chrono::Local::now().format(&self.clock_format).to_string();
         if now != self.clock {
+            if self.daylight {
+                redraw |= self.set_wallpaper(ferrite_config::daylight_wallpaper(
+                    chrono::Timelike::hour(&chrono::Local::now()),
+                ));
+            }
             self.clock = now;
             self.panel.dirty = true;
             if let Some(l) = self.lock.as_mut() {
@@ -1017,6 +1038,7 @@ impl Shell {
             self.tasks = tasks;
             self.panel.dirty = true;
         }
+        let layout = self.layout;
         let Shell {
             text,
             theme,
@@ -1117,6 +1139,7 @@ impl Shell {
                     clock,
                     open,
                     &mut PanelStatus {
+                        layout,
                         status: &*status,
                         ws: &*ws,
                         tray: &*tray,
@@ -1214,6 +1237,7 @@ impl Shell {
 
 /// What the panel shows besides tasks.
 pub struct PanelStatus<'a> {
+    layout: ferrite_config::PanelLayout,
     pub status: &'a crate::sysstate::SysStatus,
     pub ws: &'a WsInfo,
     pub tray: &'a [crate::tray::TrayItem],
@@ -1251,10 +1275,22 @@ fn draw_panel(
     let by = (h - size::CONTROL) / 2.0;
 
     // Launcher button
-    let lb = Rect::new(space::S, by, 44.0, size::CONTROL);
+    let classic = ps.layout == ferrite_config::PanelLayout::Classic;
+    let dock = ps.layout == ferrite_config::PanelLayout::Dock;
+    let lb = Rect::new(space::S, by, if classic { 88. } else { 44. }, size::CONTROL);
     let lit = open == Some(Menu::Launcher);
     panel_button(ui, clicks, lb, lit);
-    ui.logo(lb.x + lb.w / 2.0, lb.y + lb.h / 2.0, 22.0);
+    ui.logo(lb.x + 22., lb.y + lb.h / 2.0, 22.0);
+    if classic {
+        ui.text_in(
+            "Start",
+            Rect::new(lb.x + 40., lb.y, 48., lb.h),
+            text::BODY,
+            FontWeight::Semibold,
+            t.text,
+            false,
+        );
+    }
     if clicks.clicked(lb) {
         *toggle = Some(Some(Menu::Launcher));
     }
@@ -1306,7 +1342,7 @@ fn draw_panel(
         0.0,
         t.separator,
     );
-    let x0 = x0 + space::M;
+    let mut x0 = x0 + space::M;
 
     // Right side, right to left: power, clock, status, tray.
     let pb = Rect::new(w - space::S - 40.0, by, 40.0, size::CONTROL);
@@ -1465,7 +1501,11 @@ fn draw_panel(
     // Task buttons
     let avail = (clock_left - x0).max(0.0);
     if !tasks.is_empty() {
-        let bw = (avail / tasks.len() as f32).min(200.0);
+        let bw = (avail / tasks.len() as f32).min(if dock { 48. } else { 200. });
+        if dock {
+            let width = bw * tasks.len() as f32;
+            x0 = ((w - width) / 2.).min(clock_left - width).max(x0);
+        }
         for (i, task) in tasks.iter().enumerate() {
             let r = Rect::new(x0 + i as f32 * bw, by, bw - space::XS, size::CONTROL);
             if r.w < 28.0 {
@@ -1495,7 +1535,11 @@ fn draw_panel(
                 ui,
                 task_icons.get(i).and_then(Option::as_ref),
                 &task.title,
-                Rect::new(r.x + space::S + 2.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0),
+                if dock {
+                    r.center(24., 24.)
+                } else {
+                    Rect::new(r.x + space::S + 2.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0)
+                },
             );
             if r.w > 64.0 {
                 ui.text_in(
@@ -1526,6 +1570,22 @@ fn popup_background(ui: &mut Ui, rad: f32, border: Color) {
     let full = Rect::new(0.0, 0.0, ui.width(), ui.area.h);
     ui.fill(full, rad, t.chrome.mix(t.surface, 0.5));
     ui.stroke(full, rad, 1.0, border);
+}
+
+#[path = "../../ferrite-calc/src/eval.rs"]
+mod calculator;
+
+fn calculation(q: &str) -> Option<String> {
+    let expression = q.strip_prefix('=').unwrap_or(q);
+    if expression.len() > 128
+        || !expression.contains(|c: char| c.is_ascii_digit())
+        || !expression.contains(['+', '-', '*', '/', '×', '÷', '^', '%', '('])
+    {
+        return None;
+    }
+    calculator::eval(expression, 0., false)
+        .ok()
+        .map(calculator::format)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1560,7 +1620,7 @@ fn draw_launcher(
     let input = ui.input.clone();
     ui.scope(inner, |ui| {
         let sr = ui.allocate(size::CONTROL + 4.0);
-        if ui.text_field_at("Search", sr, query, "Search apps", false) {
+        if ui.text_field_at("Search", sr, query, "Search apps and settings", false) {
             *selected = 0;
         }
         // Search icon on the right of the field.
@@ -1570,8 +1630,36 @@ fn draw_launcher(
             t.text_faint,
         );
         ui.space(space::M);
-        let q = query.to_lowercase();
-        let matches: Vec<&AppEntry> = apps
+        let q = query.trim().to_lowercase();
+        let mut destinations: Vec<_> = ferrite_ui::search::find(&q)
+            .into_iter()
+            .filter_map(|d| {
+                let id = if d.software() {
+                    "osmium"
+                } else {
+                    "ferrite-settings"
+                };
+                apps.iter().find(|a| a.id == id).map(|a| a.destination(d))
+            })
+            .collect();
+        if let Some(answer) = calculation(&q)
+            && let Some(calc) = apps.iter().find(|a| a.id == "ferrite-calc")
+        {
+            let mut result = calc.clone();
+            result.name = format!("= {answer}");
+            result.comment = "Calculator".into();
+            destinations.insert(0, result);
+        }
+        if !q.is_empty() && allowed.is_empty() {
+            destinations.extend(
+                recent
+                    .iter()
+                    .filter(|(name, _)| name.to_lowercase().contains(&q))
+                    .take(5)
+                    .map(|(name, path)| AppEntry::recent_file(name, path)),
+            );
+        }
+        let mut matches: Vec<&AppEntry> = apps
             .iter()
             .filter(|a| {
                 q.is_empty()
@@ -1579,6 +1667,15 @@ fn draw_launcher(
                     || a.comment.to_lowercase().contains(&q)
             })
             .collect();
+        if !q.is_empty() {
+            matches.sort_by_key(|a| a.name.to_lowercase() != q);
+            let exact = matches
+                .iter()
+                .take_while(|a| a.name.to_lowercase() == q)
+                .count();
+            matches.splice(exact..exact, destinations.iter());
+        }
+        *selected = (*selected).min(matches.len().saturating_sub(1));
         for k in &input.keys {
             match k {
                 Key::Down => *selected = (*selected + 1).min(matches.len().saturating_sub(1)),
@@ -1646,7 +1743,7 @@ fn draw_launcher(
                 }
             }
             ui.space(space::S);
-            if !recent.is_empty() {
+            if allowed.is_empty() && !recent.is_empty() {
                 let lr = ui.allocate(18.0);
                 ui.draw_text(
                     "Recent files",
@@ -1697,7 +1794,7 @@ fn draw_launcher(
         );
         ui.space(space::XS);
         if matches.is_empty() {
-            ui.empty_state("No apps match", "Try another name.");
+            ui.empty_state("No results", "Try an app, a setting or a task.");
             return;
         }
         const ROW: f32 = 52.0;
@@ -1712,13 +1809,14 @@ fn draw_launcher(
             } else if hovered {
                 ui.fill(r, radius::M, t.surface_hover);
             }
-            let img = icon(icons, &app.icon, 64);
-            draw_icon(
-                ui,
-                img.as_ref(),
-                &app.name,
-                Rect::new(r.x + space::S + 2.0, r.y + 10.0, 32.0, 32.0),
-            );
+            let icon_area = Rect::new(r.x + space::S + 2.0, r.y + 10.0, 32.0, 32.0);
+            if let Some(page) = app.setting {
+                let (_, glyph, hue) = ferrite_ui::search::page_details(page);
+                ui.badge(glyph, hue, icon_area);
+            } else {
+                let img = icon(icons, &app.icon, 64);
+                draw_icon(ui, img.as_ref(), &app.name, icon_area);
+            }
             let x = r.x + 54.0;
             let tw = r.w - 54.0 - space::M;
             if app.comment.is_empty() {
@@ -1748,7 +1846,7 @@ fn draw_launcher(
                     false,
                 );
             }
-            if favorites.contains(&app.id) {
+            if app.setting.is_none() && favorites.contains(&app.id) {
                 ui.glyph(
                     Glyph::Star,
                     Rect::new(r.right() - 26.0, r.y + 18.0, 14.0, 14.0),
@@ -1757,7 +1855,7 @@ fn draw_launcher(
             }
             if clicks.clicked(r) {
                 actions.push(Action::Launch(app.command()));
-            } else if input.secondary && hovered {
+            } else if input.secondary && hovered && app.setting.is_none() && !app.id.is_empty() {
                 actions.push(Action::TogglePin(app.id.clone()));
             }
         }
@@ -2424,6 +2522,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
     let none = Input::default();
 
     let mut desk = wallpaper_pixmap(w, h, &cfg.appearance.wallpaper);
+    let mut clean = desk.clone();
     // Two windows: an inactive one behind, an active one in front.
     for (x, y, ww, wh, title, app, active) in [
         (90.0, 70.0, 620.0, 400.0, "xclock", "xclock", false),
@@ -2543,6 +2642,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
             &clock,
             Some(Menu::Launcher),
             &mut PanelStatus {
+                layout: cfg.appearance.panel_layout,
                 status: &status,
                 ws: &ws,
                 tray: &[],
@@ -2554,13 +2654,14 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
         )
     });
     blit(&mut desk, &panel, 0.0, (h - PANEL_HEIGHT) as f32);
+    blit(&mut clean, &panel, 0., (h - PANEL_HEIGHT) as f32);
     // Notification, with the pointer on it.
     let note = Note {
         id: 1,
         app: "Updates".into(),
         icon: "ferrite-settings".into(),
         summary: "Updates are ready".into(),
-        body: "Ferrite 0.2 has been downloaded. Restart to start using it.".into(),
+        body: "Restart when you’re ready to use the new system.".into(),
         actions: vec![
             ("restart".into(), "Restart now".into()),
             ("later".into(), "Later".into()),
@@ -2638,6 +2739,27 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
     });
     blit(&mut with_launcher, &launcher, lx, ly);
     save(&with_launcher, "launcher.png")?;
+    let mut sample = AppEntry::demo("Settings", "System preferences", "ferrite-settings");
+    sample.id = "ferrite-settings".into();
+    let mut query = "make computer faster".to_string();
+    let search = piece(text, &theme, lw, lh, &none, |ui, c| {
+        draw_launcher(
+            ui,
+            c,
+            &[sample],
+            icons,
+            &mut query,
+            &mut selected,
+            &[],
+            &[],
+            &[],
+            &mut Vec::new(),
+            &mut None,
+        )
+    });
+    let mut searched = clean.clone();
+    blit(&mut searched, &search, lx, ly);
+    save(&searched, "launcher-search.png")?;
 
     // Power menu
     let (pw, ph) = POWER_SIZE;
@@ -2658,6 +2780,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
             &clock,
             Some(Menu::Power),
             &mut PanelStatus {
+                layout: cfg.appearance.panel_layout,
                 status: &status,
                 ws: &ws,
                 tray: &[],
@@ -2706,7 +2829,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
 
     // Quick settings, the calendar and the volume indicator.
     for (menu, name) in [(Menu::Quick, "quick.png"), (Menu::Calendar, "calendar.png")] {
-        let mut pix = desk.clone();
+        let mut pix = clean.clone();
         let mut anchors = HashMap::new();
         let panel = piece(&mut shell.text, &theme, w, PANEL_HEIGHT, &none, |ui, c| {
             ui.fill(
@@ -2722,6 +2845,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
                 &clock,
                 Some(menu),
                 &mut PanelStatus {
+                    layout: cfg.appearance.panel_layout,
                     status: &status,
                     ws: &ws,
                     tray: &[],
@@ -2740,7 +2864,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
                     app: "Updates".into(),
                     icon: String::new(),
                     summary: "Updates are ready".into(),
-                    body: "Restart to start using Ferrite 0.2.".into(),
+                    body: "Restart to use the new system.".into(),
                     actions: vec![],
                     timeout: None,
                     critical: false,
@@ -2813,6 +2937,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
             },
         );
         blit(&mut pix, &popup, mx, my);
+        save(&pix, name)?;
         if menu == Menu::Quick {
             let (ow, oh) = crate::quick::OSD_SIZE;
             let osd = piece(&mut shell.text, &theme, ow, oh, &none, |ui, _| {
@@ -2831,8 +2956,8 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
                 ((w - ow) / 2) as f32,
                 (h - PANEL_HEIGHT - oh - 40) as f32,
             );
+            save(&pix, "volume.png")?;
         }
-        save(&pix, name)?;
     }
     Ok(())
 }
@@ -2840,6 +2965,7 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
 /// Plausible laptop status for the screenshots.
 fn demo_status() -> crate::sysstate::SysStatus {
     crate::sysstate::SysStatus {
+        playback: Some(("Evening light".into(), false)),
         volume: Some((0.6, false)),
         output_name: "Speakers".into(),
         mic_muted: false,
@@ -2885,6 +3011,14 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_calculations() {
+        assert_eq!(calculation("=2+3*4").as_deref(), Some("14"));
+        for q in ["1/0", "3D", "42", "firefox", "1+".repeat(200).as_str()] {
+            assert!(calculation(q).is_none());
+        }
+    }
 
     #[test]
     fn titlebar_top_matches_fill_and_keeps_corners_clear() {

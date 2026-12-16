@@ -26,6 +26,7 @@ pub struct SysStatus {
     pub net: net::Status,
     /// (powered, connected devices); None without Bluetooth.
     pub bluetooth: Option<(bool, usize)>,
+    pub playback: Option<(String, bool)>,
     pub profile: Option<(String, Vec<String>)>,
 }
 
@@ -42,6 +43,7 @@ pub enum SysCmd {
     Profile(String),
     /// MPRIS: "PlayPause", "Next", "Previous".
     Media(&'static str),
+    NativeMedia(&'static str),
     Eject(String),
 }
 
@@ -77,9 +79,32 @@ fn gather() -> SysStatus {
             .flatten()
             .map(|(a, d)| (a.powered, d.iter().filter(|d| d.connected).count())),
         profile: power::profiles(),
+        playback: playback(),
     }
 }
 
+fn native(method: &str) -> Option<zbus::Message> {
+    let bus = zbus::blocking::connection::Builder::session()
+        .ok()?
+        .method_timeout(Duration::from_millis(450))
+        .build()
+        .ok()?;
+    bus.call_method(
+        Some("org.ferrite.Media"),
+        "/org/ferrite/Media",
+        Some("org.ferrite.Media"),
+        method,
+        &(),
+    )
+    .ok()
+}
+fn playback() -> Option<(String, bool)> {
+    native("Status")?
+        .body()
+        .deserialize::<(String, bool)>()
+        .ok()
+        .filter(|(title, _)| !title.is_empty())
+}
 /// Tell the first playing (or any) media player to play/pause, skip…
 fn media(method: &str) {
     let Ok(conn) = zbus::blocking::Connection::session() else {
@@ -201,7 +226,13 @@ fn run(cmd: SysCmd, tx: &Sender<SysEvent>) {
             Err(e) => Err(e),
         },
         SysCmd::Profile(p) => power::set_profile(&p),
+        SysCmd::NativeMedia(m) => native(m)
+            .map(|_| ())
+            .ok_or_else(|| "Media is unavailable.".to_string()),
         SysCmd::Media(m) => {
+            if playback().is_some() && native(m).is_some() {
+                return;
+            }
             media(m);
             Ok(())
         }
