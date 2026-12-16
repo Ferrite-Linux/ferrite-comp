@@ -30,10 +30,12 @@ impl Ferrite {
         }
         self.update_told = Some(version.clone());
         let body = if version.is_empty() || version == "new" {
-            "A new version of Ferrite has been downloaded. It's installed when you restart."
+            "A new version of Ferrite has been downloaded. Restart to apply pending changes. App changes go first."
                 .to_string()
         } else {
-            format!("Ferrite {version} has been downloaded. It's installed when you restart.")
+            format!(
+                "Ferrite {version} has been downloaded. Restart to apply pending changes. App changes go first."
+            )
         };
         // Stays up until answered: a 6-second toast is easy to miss.
         self.internal_note_with(
@@ -64,7 +66,7 @@ impl Ferrite {
         let update = std::path::Path::new("/run/ferrite/update-ready").exists();
         if update {
             self.internal_note_with(
-                "Installing the update",
+                "Preparing pending changes",
                 if shutdown {
                     "Ferrite shuts down when it's done. Keep the computer plugged in."
                 } else {
