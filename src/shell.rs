@@ -320,10 +320,10 @@ pub struct Shadows {
 impl Shadows {
     fn new() -> Self {
         Self {
-            window: ShadowTex::new(WINDOW_RADIUS, elevation::HIGH),
-            window_inactive: ShadowTex::new(WINDOW_RADIUS, elevation::MID),
-            menu: ShadowTex::new(radius::XL, elevation::HIGH),
-            toast: ShadowTex::new(radius::L, elevation::MID),
+            window: ShadowTex::new(WINDOW_RADIUS, elevation::HIGH, false),
+            window_inactive: ShadowTex::new(WINDOW_RADIUS, elevation::MID, false),
+            menu: ShadowTex::new(radius::XL, elevation::HIGH, true),
+            toast: ShadowTex::new(radius::L, elevation::MID, true),
         }
     }
 }
@@ -1929,14 +1929,7 @@ fn draw_titlebar(ui: &mut Ui, key: &TitlebarKey, img: Option<&Arc<Image>>) {
     let bg = titlebar_color(&t, key.active);
     let rad = if key.maximized { 0.0 } else { WINDOW_RADIUS };
     ui.fill_corners(Rect::new(0.0, 0.0, w, h), [rad, rad, 0.0, 0.0], bg);
-    // A faint top highlight, and a hairline between titlebar and content.
-    if !key.maximized {
-        ui.fill_corners(
-            Rect::new(0.0, 0.0, w, 1.0),
-            [rad, rad, 0.0, 0.0],
-            Color::hex(0xffffff).with_alpha(if key.active { 16 } else { 8 }),
-        );
-    }
+    // Keep the content separator inside the window and the top edge clean.
     ui.fill(Rect::new(0.0, h - 1.0, w, 1.0), 0.0, t.separator);
     let fg = if key.active { t.text } else { t.text_faint };
 
@@ -2058,7 +2051,7 @@ pub struct ShadowTex {
 }
 
 impl ShadowTex {
-    pub fn new(rad: f32, s: ferrite_ui::Shadow) -> Self {
+    pub fn new(rad: f32, s: ferrite_ui::Shadow, outline: bool) -> Self {
         let pad = (s.blur * 0.6 + s.y.abs()).ceil() as i32 + 2;
         let corner = rad.ceil() as i32 + 2;
         let side = 2 * (pad + corner) + 1;
@@ -2085,15 +2078,17 @@ impl ShadowTex {
                 None,
             );
         }
-        // A hairline just outside the edge: on dark wallpapers it, more than
-        // the shadow, shows where a window ends.
-        canvas::stroke_rect(
-            &mut pix.as_mut(),
-            Rect::new(obj.x - 1.0, obj.y - 1.0, obj.w + 2.0, obj.h + 2.0),
-            rad + 1.0,
-            1.0,
-            Color::hex(0xffffff).with_alpha(20),
-        );
+        if outline {
+            // A hairline just outside the edge: on dark wallpapers it, more than
+            // the shadow, shows where a window ends.
+            canvas::stroke_rect(
+                &mut pix.as_mut(),
+                Rect::new(obj.x - 1.0, obj.y - 1.0, obj.w + 2.0, obj.h + 2.0),
+                rad + 1.0,
+                1.0,
+                Color::hex(0xffffff).with_alpha(20),
+            );
+        }
         Self {
             buffer: buffer_from(pix.data(), side, side, 1),
             pad,
@@ -2444,13 +2439,6 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
             } else {
                 elevation::MID
             },
-        );
-        canvas::stroke_rect(
-            &mut desk.as_mut(),
-            Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0),
-            WINDOW_RADIUS + 1.0,
-            1.0,
-            Color::hex(0xffffff).with_alpha(20),
         );
         let key = TitlebarKey {
             title: title.into(),
@@ -2891,5 +2879,35 @@ impl Shell {
             .filter(|a| ids.iter().any(|i| i.trim_end_matches(".desktop") == a.id))
             .map(|a| a.command())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titlebar_top_matches_fill_and_keeps_corners_clear() {
+        let mut text = TextEngine::new();
+        for active in [true, false] {
+            let key = TitlebarKey {
+                title: "Files".into(),
+                app_id: String::new(),
+                width: 480,
+                active,
+                maximized: false,
+                hover: None,
+            };
+            let bar = piece(
+                &mut text,
+                &Theme::default(),
+                key.width,
+                TITLEBAR,
+                &Input::default(),
+                |ui, _| draw_titlebar(ui, &key, None),
+            );
+            assert_eq!(bar.pixel(0, 0).unwrap().alpha(), 0);
+            assert_eq!(bar.pixel(240, 0), bar.pixel(240, 2));
+        }
     }
 }
