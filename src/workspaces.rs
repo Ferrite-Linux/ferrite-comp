@@ -95,9 +95,13 @@ impl Ferrite {
             let ws = self.window_workspace(&w);
             if ws == self.workspace {
                 win_state(&w).borrow_mut().last_loc = self.space.element_location(&w);
+                win_state(&w).borrow_mut().opened = None;
                 self.space.unmap_elem(&w);
             }
         }
+        let transition = (self.config.windows.animations
+            && !self.config.accessibility.reduce_motion)
+            .then(Instant::now);
         self.workspace = i;
         let mut top = None;
         for w in self.windows.clone() {
@@ -109,6 +113,7 @@ impl Ferrite {
                 .last_loc
                 .unwrap_or_else(|| (100, 100).into());
             self.map_window(&w, loc, false);
+            win_state(&w).borrow_mut().opened = transition;
             top = Some(w);
         }
         // The window that was focused here last comes up first.

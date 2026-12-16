@@ -297,6 +297,8 @@ pub struct Shell {
     pub status: crate::sysstate::SysStatus,
     /// Notifications seen (or held back by do-not-disturb), newest first.
     pub history: Vec<crate::quick::Past>,
+    sounds: bool,
+    last_chime: Option<Instant>,
     dnd: bool,
     night: bool,
     pub osd: Option<(crate::quick::Osd, Region, Instant)>,
@@ -402,6 +404,8 @@ impl Shell {
             shadows: Shadows::new(),
             status: Default::default(),
             history: Vec::new(),
+            sounds: false,
+            last_chime: None,
             dnd: false,
             night: false,
             osd: None,
@@ -422,6 +426,7 @@ impl Shell {
     pub fn set_config(&mut self, cfg: &ferrite_config::Config) {
         self.theme = crate::desktop::theme_for(cfg);
         self.animate = cfg.windows.animations && !cfg.accessibility.reduce_motion;
+        self.sounds = cfg.notifications.sounds;
         self.dnd = cfg.notifications.do_not_disturb;
         self.night = cfg.night_light.enabled;
         self.favorites = cfg.launcher.favorites.clone();
@@ -620,6 +625,19 @@ impl Shell {
             t.note = note;
             t.region.dirty = true;
         } else {
+            if self.sounds
+                && !self.dnd
+                && self
+                    .last_chime
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                self.last_chime = Some(Instant::now());
+                crate::spawn(if note.critical {
+                    "pw-play /usr/share/sounds/ferrite/urgent.wav"
+                } else {
+                    "pw-play /usr/share/sounds/ferrite/note.wav"
+                });
+            }
             let until = note
                 .timeout
                 .map(|ms| Instant::now() + Duration::from_millis(ms));
