@@ -11,6 +11,8 @@
 //! Shortcuts are listed in input.rs.
 
 mod apps;
+mod cursor;
+mod cursor_theme;
 mod desktop;
 mod gestures;
 mod handlers;
@@ -161,6 +163,7 @@ fn main() {
             let cfg = ferrite_config::Config::load();
             let px = (20.0 * cfg.accessibility.cursor_size.clamp(1.0, 3.0)).round() as u32;
             std::env::set_var("XCURSOR_SIZE", px.to_string());
+            std::env::set_var("XCURSOR_THEME", cursor_theme::NAME);
             std::env::set_var(
                 "GTK_THEME",
                 if cfg.light() {
@@ -176,6 +179,7 @@ fn main() {
         }
     }
     if desktop {
+        cursor_theme::update(state.config.accent());
         xwayland::start(&mut state);
         notify::start(&mut state);
         sysstate::start(&mut state);
@@ -192,7 +196,7 @@ fn main() {
         // Let D-Bus activated and systemd --user services find the display.
         spawn(
             "dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
-             XDG_SESSION_TYPE XDG_SESSION_DESKTOP 2>/dev/null; \
+             XDG_SESSION_TYPE XDG_SESSION_DESKTOP XCURSOR_THEME XCURSOR_SIZE 2>/dev/null; \
              systemctl --user start ferrite-session.target",
         );
         // The polkit agent (password prompts for admin actions); started

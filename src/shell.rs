@@ -268,6 +268,9 @@ fn buffer_from(pixels: &[u8], w: i32, h: i32, scale: i32) -> MemoryRenderBuffer 
 pub struct Shell {
     text: TextEngine,
     theme: Theme,
+    /// The lock screen's backdrop is always dark, so its text is light in the
+    /// light style too.
+    lock_theme: Theme,
     pub panel: Region,
     pub menu: Option<(Menu, Region)>,
     /// When the open menu appeared, while its animation runs.
@@ -382,6 +385,7 @@ impl Shell {
         let mut shell = Self {
             text: TextEngine::new(),
             theme: Theme::default(),
+            lock_theme: Theme::default(),
             panel: Region::new(Rectangle::default()),
             menu: None,
             menu_opened: None,
@@ -425,6 +429,8 @@ impl Shell {
     /// Apply desktop settings (accent, wallpaper, clock).
     pub fn set_config(&mut self, cfg: &ferrite_config::Config) {
         self.theme = crate::desktop::theme_for(cfg);
+        let a = &cfg.accessibility;
+        self.lock_theme = Theme::for_settings(cfg.accent(), false, a.high_contrast, a.large_text);
         self.animate = cfg.windows.animations && !cfg.accessibility.reduce_motion;
         self.sounds = cfg.notifications.sounds;
         self.dnd = cfg.notifications.do_not_disturb;
@@ -866,6 +872,16 @@ impl Shell {
         }
     }
 
+    /// The pointer to show over the shell at `p`.
+    pub fn cursor(&self, p: Point<f64, Logical>) -> ferrite_ui::CursorIcon {
+        let region = match (&self.lock, &self.menu) {
+            (Some(l), _) => &l.region,
+            (None, Some((_, r))) if r.contains(p) => r,
+            _ => &self.panel,
+        };
+        region.mem.cursor
+    }
+
     pub fn button(&mut self, p: Point<f64, Logical>, pressed: bool) {
         self.pointer(Some(p));
         if let Some(l) = self.lock.as_mut() {
@@ -1023,7 +1039,7 @@ impl Shell {
                 let busy = checking.is_some();
                 region.draw(
                     &mut self.text,
-                    &self.theme,
+                    &self.lock_theme,
                     Color::hex(0x0b0907),
                     |ui, _| {
                         draw_lock(
@@ -1593,6 +1609,19 @@ fn popup_background(ui: &mut Ui, rad: f32, border: Color) {
 #[path = "../../ferrite-calc/src/eval.rs"]
 mod calculator;
 
+/// How well an app's name matches a search: 0 it's the name, 1 the name
+/// starts with it ("di" for Disks), 2 it's elsewhere.
+fn name_rank(name: &str, q: &str) -> u8 {
+    let name = name.to_lowercase();
+    if name == q {
+        0
+    } else if name.starts_with(q) {
+        1
+    } else {
+        2
+    }
+}
+
 fn calculation(q: &str) -> Option<String> {
     let expression = q.strip_prefix('=').unwrap_or(q);
     if expression.len() > 128
@@ -1686,12 +1715,16 @@ fn draw_launcher(
             })
             .collect();
         if !q.is_empty() {
-            matches.sort_by_key(|a| a.name.to_lowercase() != q);
-            let exact = matches
+            matches.sort_by_key(|a| name_rank(&a.name, &q));
+            // A sum, or a setting's whole name, goes before half an app name.
+            let sure = destinations
+                .first()
+                .is_some_and(|d| d.name.starts_with("= ") || d.name.to_lowercase() == q);
+            let first = matches
                 .iter()
-                .take_while(|a| a.name.to_lowercase() == q)
+                .take_while(|a| name_rank(&a.name, &q) <= u8::from(!sure))
                 .count();
-            matches.splice(exact..exact, destinations.iter());
+            matches.splice(first..first, destinations.iter());
         }
         *selected = (*selected).min(matches.len().saturating_sub(1));
         for k in &input.keys {
@@ -3029,6 +3062,59 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_names_go_before_settings() {
+        // "di" + Enter is the Disks app, not the Displays settings...
+        assert_eq!(first_hit("di"), "ferrite-disks");
+        // ...but a setting's whole name, or a task, still opens the setting.
+        for (q, page) in [("displays", "displays"), ("make computer faster", "power")] {
+            let want = format!("ferrite-settings {page} ");
+            assert!(first_hit(q).starts_with(&want), "{q}");
+        }
+    }
+
+    /// What Enter starts after typing `query` in the launcher.
+    fn first_hit(query: &str) -> String {
+        let app = |id: &str, name: &str| {
+            let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={id}\n");
+            crate::apps::parse(id, &text).unwrap()
+        };
+        let apps = [
+            app("ferrite-settings", "Settings"),
+            app("ferrite-disks", "Disks"),
+            app("displays-tool", "Displays Tool"),
+        ];
+        let (w, h) = LAUNCHER_SIZE;
+        let input = Input {
+            keys: vec![Key::Enter],
+            ..Input::default()
+        };
+        let mut actions = Vec::new();
+        let mut text = TextEngine::new();
+        piece(&mut text, &Theme::default(), w, h, &input, |ui, c| {
+            draw_launcher(
+                ui,
+                c,
+                &apps,
+                &mut Icons::default(),
+                &mut query.to_string(),
+                &mut 0,
+                &[],
+                &[],
+                &[],
+                &mut actions,
+                &mut None,
+            )
+        });
+        actions
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Launch(cmd) => Some(cmd),
+                _ => None,
+            })
+            .expect("something to open")
+    }
 
     #[test]
     fn launcher_calculations() {

@@ -93,7 +93,9 @@ pub struct Ferrite {
     pub udev: Option<Udev>,
     /// Something changed on screen; render at the next opportunity.
     pub needs_redraw: bool,
-    pub cursor_visible: bool,
+    /// The pointer the app under it asked for (see cursor.rs).
+    pub cursor_image: smithay::input::pointer::CursorImageStatus,
+    pub cursor_shape_state: smithay::wayland::cursor_shape::CursorShapeManagerState,
 
     // ---- desktop mode (`--desktop`) ----
     /// Panel, launcher, titlebars and wallpaper. None in kiosk mode
@@ -180,6 +182,8 @@ impl Ferrite {
         let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         let pointer_gestures_state =
             smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&dh);
+        let cursor_shape_state =
+            smithay::wayland::cursor_shape::CursorShapeManagerState::new::<Self>(&dh);
         let shortcuts_inhibit_state =
             smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Self>(
                 &dh,
@@ -232,7 +236,8 @@ impl Ferrite {
             notify_bus: None,
             udev: None,
             needs_redraw: true,
-            cursor_visible: true,
+            cursor_image: smithay::input::pointer::CursorImageStatus::default_named(),
+            cursor_shape_state,
             shell: desktop.then(|| Shell::new(&config)),
             config,
             windows: Vec::new(),

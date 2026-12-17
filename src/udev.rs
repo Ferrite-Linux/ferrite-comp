@@ -28,7 +28,7 @@ use smithay::{
                 AsRenderElements, Kind,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 solid::{SolidColorBuffer, SolidColorRenderElement},
-                surface::WaylandSurfaceRenderElement,
+                surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
                 utils::RescaleRenderElement,
             },
             gles::GlesRenderer,
@@ -38,6 +38,7 @@ use smithay::{
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
     desktop::layer_map_for_output,
+    input::pointer::CursorImageStatus,
     output::{Mode as WlMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
@@ -84,7 +85,7 @@ pub struct Udev {
     render_node: Option<DrmNode>,
     renderer: GlesRenderer,
     pub heads: Vec<Head>,
-    cursor: (MemoryRenderBuffer, Point<i32, Logical>),
+    cursors: crate::cursor::Cursors,
     /// Plain-colour overlays by name (kept so damage tracking knows them).
     solids: std::collections::HashMap<String, SolidColorBuffer>,
 }
@@ -273,7 +274,7 @@ pub fn run(
         render_node,
         renderer,
         heads: Vec::new(),
-        cursor: cursor_buffer(
+        cursors: crate::cursor::Cursors::new(
             state.config.accent(),
             state.config.accessibility.cursor_size,
         ),
@@ -656,6 +657,7 @@ impl Ferrite {
         let zoom = self.config.accessibility.zoom;
         let night = self.night_overlay;
         let pointer_pos = self.seat.get_pointer().unwrap().current_location();
+        let cursor = self.cursor_at(pointer_pos);
         let hovered_slot = self.overview_hover();
         let accent = self.config.accent();
         let snap_preview = self.snap_preview;
@@ -675,7 +677,7 @@ impl Ferrite {
         };
         let Udev {
             renderer,
-            cursor,
+            cursors,
             solids,
             ..
         } = udev;
@@ -768,17 +770,30 @@ impl Ferrite {
                 .map(plain),
             );
         }
-        if self.cursor_visible && with_cursor && out_geo.to_f64().contains(pointer_pos) {
-            elements.extend(
-                memory(
-                    renderer,
-                    &cursor.0,
-                    pointer_pos.to_i32_round() - cursor.1,
-                    None,
-                    Kind::Cursor,
-                )
-                .map(plain),
-            );
+        if with_cursor && out_geo.to_f64().contains(pointer_pos) {
+            let at = pointer_pos.to_i32_round();
+            match &cursor {
+                CursorImageStatus::Hidden => {}
+                CursorImageStatus::Named(icon) => {
+                    let (buf, hot) = cursors.get(*icon);
+                    elements
+                        .extend(memory(renderer, buf, at - *hot, None, Kind::Cursor).map(plain));
+                }
+                // Drawn by the app itself.
+                CursorImageStatus::Surface(s) => {
+                    output.enter(s);
+                    let loc = phys(at - crate::cursor::hotspot(s));
+                    let drawn: Vec<FrameElement> = render_elements_from_surface_tree(
+                        renderer,
+                        s,
+                        loc,
+                        scale,
+                        1.0,
+                        Kind::Cursor,
+                    );
+                    elements.extend(drawn.into_iter().map(plain));
+                }
+            }
         }
         if let Some(k) = night
             && with_cursor
@@ -1184,6 +1199,12 @@ impl Ferrite {
                 }
             }
         }
+        // An app's own pointer picture may be animated.
+        if let CursorImageStatus::Surface(s) = &self.cursor_image {
+            smithay::desktop::utils::send_frames_surface_tree(s, output, time, throttle, |_, _| {
+                Some(output.clone())
+            });
+        }
         for layer in layer_map_for_output(output).layers() {
             layer.send_frame(output, time, throttle, |_, _| Some(output.clone()));
         }
@@ -1237,32 +1258,9 @@ impl Ferrite {
 impl Udev {
     /// Redraw the pointer in a new accent colour.
     pub fn set_accent(&mut self, accent: u32, cursor_size: f64) {
-        self.cursor = cursor_buffer(accent, cursor_size);
+        self.cursors = crate::cursor::Cursors::new(accent, cursor_size);
         for head in &mut self.heads {
             head.dirty = true;
         }
     }
-}
-
-/// The normal pointer is drawn at this fraction of its design size (18.5 px
-/// tall at 1x becomes about 15 px).
-const CURSOR_BASE: f64 = 0.8;
-
-/// The pointer in the accent colour (see ferrite_ui::cursor), with its hotspot.
-fn cursor_buffer(accent: u32, size: f64) -> (MemoryRenderBuffer, Point<i32, Logical>) {
-    // Drawn at twice the size and scaled down: sharp on HiDPI screens. The
-    // normal size is a little smaller than the shape's design size.
-    let size = size.clamp(1.0, 3.0) * CURSOR_BASE;
-    let c = ferrite_ui::cursor::arrow(ferrite_ui::Color::hex(accent), (2.0 * size) as f32);
-    let buf = MemoryRenderBuffer::from_slice(
-        &c.image.data,
-        // tiny-skia's RGBA bytes are DRM's ABGR8888 (little-endian).
-        Fourcc::Abgr8888,
-        (c.image.width as i32, c.image.height as i32),
-        2,
-        Transform::Normal,
-        None,
-    );
-    let hot: Point<i32, Logical> = Point::from(c.hotspot);
-    (buf, (hot.x / 2, hot.y / 2).into())
 }

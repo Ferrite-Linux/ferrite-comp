@@ -90,6 +90,7 @@ impl CompositorHandler for Ferrite {
                 }
             }
         }
+        self.cursor_commit(surface);
         self.handle_xdg_commit(surface);
         self.handle_layer_commit(surface);
         self.needs_redraw = true;
@@ -121,8 +122,7 @@ impl SeatHandler for Ferrite {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        // We always draw our own arrow, unless a client hides the pointer.
-        self.cursor_visible = !matches!(image, CursorImageStatus::Hidden);
+        self.cursor_image = image;
         self.needs_redraw = true;
     }
 
@@ -551,6 +551,10 @@ impl smithay::wayland::fractional_scale::FractionalScaleHandler for Ferrite {}
 smithay::delegate_fractional_scale!(Ferrite);
 smithay::delegate_viewporter!(Ferrite);
 smithay::delegate_pointer_gestures!(Ferrite);
+
+// Apps name the pointer they want and we draw it (graphics tablets have none).
+impl smithay::wayland::tablet_manager::TabletSeatHandler for Ferrite {}
+smithay::delegate_cursor_shape!(Ferrite);
 
 // Games and remote desktops may ask for every key (Super included).
 impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandler for Ferrite {

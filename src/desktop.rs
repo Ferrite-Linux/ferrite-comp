@@ -138,19 +138,16 @@ impl Ferrite {
                 self.move_to_workspace(&w, last);
             }
         }
-        if old.accessibility.cursor_size != self.config.accessibility.cursor_size
-            && let Some(udev) = self.udev.as_mut()
-        {
-            udev.set_accent(self.config.accent(), self.config.accessibility.cursor_size);
-        }
         if let Some(shell) = self.shell.as_mut() {
             shell.set_config(&self.config);
         }
         // The pointer follows the accent colour.
-        if old.accent() != self.config.accent()
-            && let Some(udev) = self.udev.as_mut()
-        {
-            udev.set_accent(self.config.accent(), self.config.accessibility.cursor_size);
+        let recoloured = old.accent() != self.config.accent();
+        if recoloured {
+            crate::cursor_theme::update(self.config.accent());
+        }
+        if recoloured || old.accessibility.cursor_size != self.config.accessibility.cursor_size {
+            self.update_cursors();
         }
         let i = self.config.input.clone();
         if (old.input.keyboard_layout != i.keyboard_layout

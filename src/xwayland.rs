@@ -50,7 +50,10 @@ pub fn start(state: &mut Ferrite) {
                 display_number,
             } => {
                 match X11Wm::start_wm(state.loop_handle.clone(), x11_socket, client.clone()) {
-                    Ok(wm) => state.xwm = Some(wm),
+                    Ok(wm) => {
+                        state.xwm = Some(wm);
+                        state.update_cursors();
+                    }
                     Err(e) => {
                         tracing::warn!("X11 window manager: {e}");
                         return;
