@@ -160,7 +160,7 @@ impl Ferrite {
 
     // ---------- snapping ----------
 
-    fn snap_rect(&self, work: Rectangle<i32, Logical>, side: Snap) -> Rectangle<i32, Logical> {
+    pub fn snap_rect(&self, work: Rectangle<i32, Logical>, side: Snap) -> Rectangle<i32, Logical> {
         let half = work.size.w / 2;
         let mid = work.size.h / 2;
         let (x, w) = if side.left() {

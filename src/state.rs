@@ -95,6 +95,13 @@ pub struct Ferrite {
     pub needs_redraw: bool,
     /// The pointer the app under it asked for (see cursor.rs).
     pub cursor_image: smithay::input::pointer::CursorImageStatus,
+    /// The last input was a finger: no pointer until the mouse moves.
+    pub pointer_hidden: bool,
+    pub touches: crate::touch::Touches,
+    pub pen: crate::pen::Pen,
+    /// Apps that handle pens themselves.
+    pub pen_clients: std::collections::HashSet<ClientId>,
+    pub tablet_state: smithay::wayland::tablet_manager::TabletManagerState,
     pub cursor_shape_state: smithay::wayland::cursor_shape::CursorShapeManagerState,
 
     // ---- desktop mode (`--desktop`) ----
@@ -182,6 +189,7 @@ impl Ferrite {
         let viewporter_state = smithay::wayland::viewporter::ViewporterState::new::<Self>(&dh);
         let pointer_gestures_state =
             smithay::wayland::pointer_gestures::PointerGesturesState::new::<Self>(&dh);
+        let tablet_state = smithay::wayland::tablet_manager::TabletManagerState::new::<Self>(&dh);
         let cursor_shape_state =
             smithay::wayland::cursor_shape::CursorShapeManagerState::new::<Self>(&dh);
         let shortcuts_inhibit_state =
@@ -237,6 +245,11 @@ impl Ferrite {
             udev: None,
             needs_redraw: true,
             cursor_image: smithay::input::pointer::CursorImageStatus::default_named(),
+            pointer_hidden: false,
+            touches: Default::default(),
+            pen: Default::default(),
+            pen_clients: Default::default(),
+            tablet_state,
             cursor_shape_state,
             shell: desktop.then(|| Shell::new(&config)),
             config,

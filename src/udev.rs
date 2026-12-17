@@ -43,7 +43,10 @@ use smithay::{
     reexports::{
         calloop::EventLoop,
         drm::control::{Device as _, Mode as DrmMode, ModeTypeFlags, connector, crtc},
-        input::{Device as InputDevice, Libinput},
+        input::{
+            Device as InputDevice, Event, Libinput,
+            event::{DeviceEvent, EventTrait},
+        },
         rustix::fs::OFlags,
         wayland_server::backend::GlobalId,
     },
@@ -181,18 +184,8 @@ pub fn run(
     handle
         .insert_source(input_backend, |event, _, state| {
             match &event {
-                InputEvent::DeviceAdded { device } => {
-                    let mut d = device.clone();
-                    crate::input::configure_device(&mut d, &state.config.input);
-                    if let Some(u) = state.udev.as_mut() {
-                        u.input_devices.push(d);
-                    }
-                }
-                InputEvent::DeviceRemoved { device } => {
-                    if let Some(u) = state.udev.as_mut() {
-                        u.input_devices.retain(|d| d != device);
-                    }
-                }
+                InputEvent::DeviceAdded { device } => state.input_device_added(device),
+                InputEvent::DeviceRemoved { device } => state.input_device_removed(device),
                 _ => {}
             }
             state.process_input_event(event)
@@ -224,6 +217,7 @@ pub fn run(
                     for h in &mut udev.heads {
                         let _ = h.compositor.reset_state();
                     }
+                    state.read_input_devices();
                     state.configure_outputs();
                     state.needs_redraw = true;
                 }
@@ -280,6 +274,7 @@ pub fn run(
         ),
         solids: Default::default(),
     });
+    state.read_input_devices();
     state.configure_outputs();
     if state.udev.as_ref().is_some_and(|u| u.heads.is_empty()) {
         return Err("no connected display".into());
@@ -544,6 +539,7 @@ impl Ferrite {
         if let Some(t) = self.night_applied {
             self.apply_night_light(Some(t));
         }
+        self.refit_windows();
         // Bring back windows and the pointer that are now off-screen.
         let lost: Vec<_> = self
             .windows
@@ -1169,6 +1165,52 @@ impl Ferrite {
             let buf = self.shell.as_mut().unwrap().titlebar(key.clone());
             state.borrow_mut().titlebar = Some((key, buf));
         }
+    }
+
+    /// Take in the devices libinput found when it was started or resumed. It
+    /// doesn't say so until one of them is used, which is too late for apps
+    /// to learn that there is a touchscreen.
+    fn read_input_devices(&mut self) {
+        let Some(mut libinput) = self.udev.as_ref().map(|u| u.libinput.clone()) else {
+            return;
+        };
+        if let Err(e) = libinput.dispatch() {
+            tracing::warn!("libinput: {e}");
+        }
+        for event in &mut libinput {
+            match event {
+                Event::Device(DeviceEvent::Added(e)) => self.input_device_added(&e.device()),
+                Event::Device(DeviceEvent::Removed(e)) => self.input_device_removed(&e.device()),
+                _ => {}
+            }
+        }
+    }
+
+    fn input_device_added(&mut self, device: &InputDevice) {
+        let mut d = device.clone();
+        crate::input::configure_device(&mut d, &self.config.input);
+        if let Some(u) = self.udev.as_mut() {
+            u.input_devices.push(d);
+        }
+        self.tablet_added(device);
+        self.input_devices_changed();
+    }
+
+    fn input_device_removed(&mut self, device: &InputDevice) {
+        if let Some(u) = self.udev.as_mut() {
+            u.input_devices.retain(|d| d != device);
+        }
+        self.tablet_removed(device);
+        self.input_devices_changed();
+    }
+
+    fn input_devices_changed(&mut self) {
+        let devices = self
+            .udev
+            .as_ref()
+            .map(|u| u.input_devices.clone())
+            .unwrap_or_default();
+        self.touchscreens_changed(&devices);
     }
 
     pub fn send_frame_callbacks(&mut self, output: &Output) {

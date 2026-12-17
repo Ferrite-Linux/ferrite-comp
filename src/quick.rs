@@ -77,6 +77,7 @@ fn slider(ui: &mut Ui, clicks: &Clicks, r: Rect, value: f32, max: f32) -> Option
         18.0,
         18.0,
     );
+    ui.touch_drag(r, ferrite_ui::Drag::Sideways);
     let active = clicks.pressed_in(r) && (ui.input.down || ui.input.released);
     ui.shadow(knob, 9.0, ferrite_ui::elevation::LOW);
     ui.fill(knob, 9.0, Color::hex(0xffffff));

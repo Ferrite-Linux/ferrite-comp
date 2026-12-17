@@ -98,6 +98,7 @@ pub struct Region {
     mem: UiMemory,
     pub input: Input,
     press: Option<(f32, f32)>,
+    touch: ferrite_ui::Touch,
     pub dirty: bool,
     last_draw: Instant,
 }
@@ -130,6 +131,7 @@ impl Region {
             mem: UiMemory::default(),
             input: Input::default(),
             press: None,
+            touch: Default::default(),
             dirty: true,
             last_draw: Instant::now(),
         }
@@ -175,6 +177,10 @@ impl Region {
         clear: Color,
         mut f: impl FnMut(&mut Ui, &mut Clicks),
     ) {
+        if self.input.pressed && self.press.is_none() {
+            // By a finger.
+            self.press = self.input.pointer;
+        }
         let k = self.scale;
         let (w, h) = (
             self.rect.size.w.max(1) as u32 * k as u32,
@@ -210,7 +216,7 @@ impl Region {
             mem.copy_from_slice(pixels);
             Ok::<_, ()>(vec![Rectangle::from_size((w as i32, h as i32).into())])
         });
-        self.dirty = false;
+        self.dirty = self.touch.frame_done(&mut self.input);
         self.last_draw = Instant::now();
     }
 
@@ -903,6 +909,62 @@ impl Shell {
         }
     }
 
+    /// The part of the shell at `p` that a finger works.
+    fn touched(&mut self, p: Point<f64, Logical>) -> Option<&mut Region> {
+        if let Some(l) = self.lock.as_mut() {
+            return Some(&mut l.region);
+        }
+        if let Some((_, r)) = self.menu.as_mut()
+            && r.contains(p)
+        {
+            return Some(r);
+        }
+        if self.panel.contains(p) {
+            return Some(&mut self.panel);
+        }
+        self.toasts
+            .iter_mut()
+            .map(|t| &mut t.region)
+            .find(|r| r.contains(p))
+    }
+
+    pub fn touch_down(&mut self, p: Point<f64, Logical>, finger: i32, now: Instant) {
+        if let Some(r) = self.touched(p) {
+            let at = r.local(p);
+            r.touch.down(finger, at, &mut r.input, now);
+            r.dirty = true;
+        }
+    }
+
+    /// A finger that went down at `start` is at `p`.
+    pub fn touch_motion(
+        &mut self,
+        start: Point<f64, Logical>,
+        p: Point<f64, Logical>,
+        finger: i32,
+        now: Instant,
+    ) {
+        if let Some(r) = self.touched(start) {
+            let at = r.local(p);
+            r.touch.motion(finger, at, &mut r.input, &r.mem, now);
+            r.dirty = true;
+        }
+    }
+
+    pub fn touch_up(&mut self, start: Point<f64, Logical>, finger: i32, now: Instant) {
+        if let Some(r) = self.touched(start) {
+            r.touch.up(finger, &mut r.input, now);
+            r.dirty = true;
+        }
+    }
+
+    pub fn touch_cancel(&mut self, start: Point<f64, Logical>) {
+        if let Some(r) = self.touched(start) {
+            r.touch.cancel(&mut r.input);
+            r.dirty = true;
+        }
+    }
+
     /// Does the keyboard go to the shell (menu open or locked)?
     pub fn wants_keys(&self) -> bool {
         self.lock.is_some() || self.menu.is_some()
@@ -995,6 +1057,17 @@ impl Shell {
         {
             self.osd = None;
             redraw = true;
+        }
+        // Fingers held still, and flicked lists.
+        for r in [
+            Some(&mut self.panel),
+            self.menu.as_mut().map(|(_, r)| r),
+            self.lock.as_mut().map(|l| &mut l.region),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            r.dirty |= r.touch.tick(&mut r.input, t0);
         }
         // Carets and spinners.
         if let Some(l) = self.lock.as_mut() {
@@ -1850,7 +1923,17 @@ fn draw_launcher(
         }
         const ROW: f32 = 52.0;
         let rows = (((inner.bottom() - ui.cursor) / (ROW + space::XXS)).floor() as usize).max(1);
-        let first = selected.saturating_sub(rows - 1);
+        // The wheel and fingers scroll it a row at a time; the keyboard's
+        // choice stays in view.
+        let step = ROW + space::XXS;
+        let view = Rect::new(inner.x, ui.cursor, inner.w, rows as f32 * step);
+        if !input.text.is_empty() || input.key(Key::Backspace) {
+            ui.set_scroll("apps", 0.0);
+        } else if input.key(Key::Down) || input.key(Key::Up) {
+            ui.scroll_into_view("apps", *selected as f32 * step, step, view.h);
+        }
+        let off = ui.scroll_area("apps", view, matches.len() as f32 * step);
+        let first = (off / step).round() as usize;
         for (i, app) in matches.iter().enumerate().skip(first).take(rows) {
             let r = ui.allocate(ROW);
             ui.space(space::XXS);

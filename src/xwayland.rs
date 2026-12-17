@@ -256,6 +256,7 @@ impl XwmHandler for Ferrite {
         if let Some(w) = self.x11_window(&x)
             && self.grab.is_none()
         {
+            self.touch_takes_window();
             let ptr = self.seat.get_pointer().unwrap().current_location();
             self.start_resize(w, Edges::from_x11(edge), ptr);
         }
@@ -265,6 +266,7 @@ impl XwmHandler for Ferrite {
         if let Some(w) = self.x11_window(&x)
             && self.grab.is_none()
         {
+            self.touch_takes_window();
             let ptr = self.seat.get_pointer().unwrap().current_location();
             self.start_move(w, ptr);
         }

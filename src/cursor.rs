@@ -114,6 +114,9 @@ impl Edges {
 impl Ferrite {
     /// The pointer to show at `pos`.
     pub fn cursor_at(&self, pos: Point<f64, Logical>) -> CursorImageStatus {
+        if self.pointer_hidden {
+            return CursorImageStatus::Hidden;
+        }
         let app = match &self.cursor_image {
             CursorImageStatus::Surface(s) if !s.alive() => CursorImageStatus::default_named(),
             c => c.clone(),

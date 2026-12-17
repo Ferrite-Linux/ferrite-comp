@@ -229,10 +229,11 @@ impl XdgShellHandler for Ferrite {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        let pointer = self.seat.get_pointer().unwrap();
         if !self.desktop() || self.grab.is_some() {
             return;
         }
+        self.touch_takes_window();
+        let pointer = self.seat.get_pointer().unwrap();
         if let Some(w) = self.window_for(&surface) {
             let pos = pointer.current_location();
             self.start_move(w, pos);
@@ -250,6 +251,7 @@ impl XdgShellHandler for Ferrite {
             return;
         }
         if let Some(w) = self.window_for(&surface) {
+            self.touch_takes_window();
             self.start_resize_xdg(w, edges);
         }
     }
@@ -552,8 +554,7 @@ smithay::delegate_fractional_scale!(Ferrite);
 smithay::delegate_viewporter!(Ferrite);
 smithay::delegate_pointer_gestures!(Ferrite);
 
-// Apps name the pointer they want and we draw it (graphics tablets have none).
-impl smithay::wayland::tablet_manager::TabletSeatHandler for Ferrite {}
+// Apps name the pointer they want and we draw it.
 smithay::delegate_cursor_shape!(Ferrite);
 
 // Games and remote desktops may ask for every key (Super included).

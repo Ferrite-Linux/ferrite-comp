@@ -659,6 +659,74 @@ impl Ferrite {
         self.map_window(window, (x, y).into(), true);
     }
 
+    /// The screens were turned or resized: windows that fill them, or a part,
+    /// still do, and the others are within reach.
+    pub fn refit_windows(&mut self) {
+        if !self.desktop() {
+            return;
+        }
+        let focused = self.focused_window();
+        // From the bottom up, as moving a window puts it on top.
+        let mut windows: Vec<_> = self.space.elements().cloned().collect();
+        windows.extend(self.windows.iter().cloned());
+        let mut seen = Vec::new();
+        for w in windows {
+            if seen.contains(&w) {
+                continue;
+            }
+            seen.push(w.clone());
+            let shown = self.space.element_location(&w);
+            let Some(loc) = shown.or(win_state(&w).borrow().last_loc) else {
+                continue;
+            };
+            if self.unplaced.contains(&w) {
+                continue;
+            }
+            let at = loc.to_f64() + Point::from((1.0, 1.0));
+            let (Some(output), Some(work)) = (self.output_at(at), self.work_area_at(at)) else {
+                continue;
+            };
+            let tb = if self.has_ssd(&w) { TITLEBAR } else { 0 };
+            let size = w.geometry().size;
+            let snapped = win_state(&w).borrow().snapped;
+            let to = if is_fullscreen(&w) {
+                self.space.output_geometry(&output)
+            } else if is_maximized(&w) {
+                Some(work)
+            } else {
+                snapped.map(|side| self.snap_rect(work, side))
+            };
+            let (to, size) = match to {
+                Some(r) if is_fullscreen(&w) => (r.loc, Some(r.size)),
+                Some(r) => (
+                    (r.loc.x, r.loc.y + tb).into(),
+                    Some((r.size.w, r.size.h - tb).into()),
+                ),
+                None if shown.is_some() && (size.w > work.size.w || size.h + tb > work.size.h) => {
+                    self.maximize(&w);
+                    continue;
+                }
+                None => (on_screen(loc, size, tb, work), None),
+            };
+            if shown.is_some() {
+                self.space.map_element(w.clone(), to, false);
+            } else {
+                win_state(&w).borrow_mut().last_loc = Some(to);
+            }
+            if let Some(size) = size {
+                self.request_size(&w, size);
+            } else if let Some(x) = w.x11_surface()
+                && to != loc
+            {
+                let _ = x.configure(Rectangle::new(to, x.geometry().size));
+            }
+        }
+        if focused.is_some() {
+            self.focus_window(focused);
+        }
+        self.needs_redraw = true;
+    }
+
     /// Remove a closed window from our lists.
     pub fn forget(&mut self, window: &Window) {
         self.windows.retain(|w| w != window);

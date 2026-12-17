@@ -28,8 +28,9 @@ use crate::shell::{Action as ShellAction, Menu};
 use crate::state::Ferrite;
 use crate::wm::Part;
 
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
+pub const BTN_LEFT: u32 = 0x110;
+pub const BTN_RIGHT: u32 = 0x111;
+pub const BTN_MIDDLE: u32 = 0x112;
 
 /// Apply pointer settings to a libinput device.
 pub fn configure_device(
@@ -94,6 +95,7 @@ impl Ferrite {
         match event {
             InputEvent::Keyboard { event } => self.on_key::<I>(event),
             InputEvent::PointerMotion { event } => {
+                self.pointer_hidden = false;
                 let pointer = self.seat.get_pointer().unwrap();
                 let pos = self.clamp(pointer.current_location() + event.delta());
                 self.pointer_moved(pos, event.time_msec());
@@ -110,6 +112,7 @@ impl Ferrite {
                 pointer.frame(self);
             }
             InputEvent::PointerMotionAbsolute { event } => {
+                self.pointer_hidden = false;
                 let Some(geo) = self.outputs_bounds() else {
                     return;
                 };
@@ -173,6 +176,15 @@ impl Ferrite {
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
+            InputEvent::TouchDown { event } => self.on_touch_down::<I>(event),
+            InputEvent::TouchMotion { event } => self.on_touch_motion::<I>(event),
+            InputEvent::TouchUp { event } => self.on_touch_up::<I>(event),
+            InputEvent::TouchFrame { .. } => self.on_touch_frame(),
+            InputEvent::TouchCancel { .. } => self.touch_cancel(),
+            InputEvent::TabletToolProximity { event } => self.on_pen_proximity::<I>(event),
+            InputEvent::TabletToolAxis { event } => self.pen_moved::<I, _>(&event),
+            InputEvent::TabletToolTip { event } => self.on_pen_tip::<I>(event),
+            InputEvent::TabletToolButton { event } => self.on_pen_button::<I>(event),
             InputEvent::GestureSwipeBegin { event } => self.on_swipe_begin::<I>(event),
             InputEvent::GestureSwipeUpdate { event } => self.on_swipe_update::<I>(event),
             InputEvent::GestureSwipeEnd { event } => self.on_swipe_end::<I>(event),
@@ -586,7 +598,10 @@ impl Ferrite {
     }
 
     /// Where pointer events go: nowhere over the shell, titlebars and during grabs.
-    fn pointer_focus(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+    pub fn pointer_focus(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
         if self.locked() || self.selecting_screenshot() {
             return None;
         }
@@ -596,12 +611,8 @@ impl Ferrite {
         self.surface_under(pos)
     }
 
-    fn pointer_moved(&mut self, pos: Point<f64, Logical>, time: u32) {
-        let pointer = self.seat.get_pointer().unwrap();
-        self.screenshot_motion(pos);
-        if self.grab.is_some() {
-            self.grab_motion(pos);
-        }
+    /// What's under the pointer in our own parts lights up.
+    pub fn shell_hover(&mut self, pos: Point<f64, Logical>) {
         if let Some(shell) = self.shell.as_mut() {
             shell.pointer(Some(pos));
         }
@@ -611,6 +622,15 @@ impl Ferrite {
                 .filter(|h| matches!(h.part, Part::Close | Part::Maximize | Part::Minimize))
                 .map(|h| (h.window, h.part));
         }
+    }
+
+    pub fn pointer_moved(&mut self, pos: Point<f64, Logical>, time: u32) {
+        let pointer = self.seat.get_pointer().unwrap();
+        self.screenshot_motion(pos);
+        if self.grab.is_some() {
+            self.grab_motion(pos);
+        }
+        self.shell_hover(pos);
         let under = self.pointer_focus(pos);
         pointer.motion(
             self,
@@ -625,7 +645,7 @@ impl Ferrite {
     }
 
     /// Returns whether the client under the pointer should get the button.
-    fn on_button(&mut self, button: u32, pressed: bool) -> bool {
+    pub fn on_button(&mut self, button: u32, pressed: bool) -> bool {
         if self.selecting_screenshot() {
             if button == 0x110 {
                 self.screenshot_button(pressed);
@@ -872,6 +892,10 @@ fn input_name<I: InputBackend>(e: &InputEvent<I>) -> &'static str {
         InputEvent::PointerMotionAbsolute { .. } => "motion-abs",
         InputEvent::PointerButton { .. } => "button",
         InputEvent::PointerAxis { .. } => "axis",
+        InputEvent::TouchDown { .. } => "touch-down",
+        InputEvent::TouchUp { .. } => "touch-up",
+        InputEvent::TabletToolProximity { .. } => "pen-proximity",
+        InputEvent::TabletToolTip { .. } => "pen-tip",
         InputEvent::DeviceAdded { .. } => "device-added",
         InputEvent::DeviceRemoved { .. } => "device-removed",
         _ => "other",
