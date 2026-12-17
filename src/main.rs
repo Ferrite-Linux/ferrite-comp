@@ -183,8 +183,14 @@ fn main() {
             }
         }
     }
+    if !desktop && let Some(look) = ferrite_config::LoginLook::latest() {
+        // The login screen's pointer has the colour of its user's desktop.
+        state.config = look.config();
+        state.update_cursors();
+    }
     if desktop {
         cursor_theme::update(state.config.accent());
+        state.publish_look();
         xwayland::start(&mut state);
         notify::start(&mut state);
         sysstate::start(&mut state);

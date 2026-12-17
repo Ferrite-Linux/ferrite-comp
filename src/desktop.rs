@@ -118,6 +118,13 @@ impl Ferrite {
         }
     }
 
+    /// Tell the login screen how this desktop looks.
+    pub fn publish_look(&self) {
+        if let Err(e) = ferrite_config::LoginLook::of(&self.config).publish() {
+            tracing::warn!("the login screen keeps its own look: {e}");
+        }
+    }
+
     pub fn apply_config(&mut self, cfg: ferrite_config::Config) {
         tracing::info!("settings changed");
         let old = std::mem::replace(&mut self.config, cfg);
@@ -141,6 +148,7 @@ impl Ferrite {
         if let Some(shell) = self.shell.as_mut() {
             shell.set_config(&self.config);
         }
+        self.publish_look();
         // The pointer follows the accent colour.
         let recoloured = old.accent() != self.config.accent();
         if recoloured {
