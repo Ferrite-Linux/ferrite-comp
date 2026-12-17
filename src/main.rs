@@ -10,6 +10,7 @@
 //!
 //! Shortcuts are listed in input.rs.
 
+mod anim;
 mod apps;
 mod cursor;
 mod cursor_theme;
@@ -19,6 +20,7 @@ mod handlers;
 mod input;
 mod keys;
 mod notify;
+mod osk;
 mod pam;
 mod pen;
 mod quick;
@@ -28,6 +30,7 @@ mod shell;
 mod speech;
 mod state;
 mod sysstate;
+mod text_input;
 mod touch;
 mod tray;
 mod udev;
@@ -229,15 +232,8 @@ fn main() {
             if state.desktop() {
                 state.tick_desktop();
             }
-            // A window is opening (desktop or kiosk, e.g. the installer):
-            // keep drawing until its animation ends.
-            if state
-                .windows
-                .iter()
-                .any(|w| wm::win_state(w).borrow().opened.is_some())
-            {
-                state.needs_redraw = true;
-            }
+            state.tick_osk();
+            state.tick_windows();
             state.popups.cleanup();
             state.render_if_needed();
             let _ = display_handle.flush_clients();

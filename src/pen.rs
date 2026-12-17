@@ -87,6 +87,9 @@ impl Ferrite {
         if device.has_capability(DeviceCapability::TabletTool) {
             let desc = TabletDescriptor::from(device);
             tracing::info!("pen tablet found: {}", desc.name);
+            if let Some(shell) = self.shell.as_mut() {
+                shell.set_touch(true);
+            }
             self.seat
                 .tablet_seat()
                 .add_tablet::<Self>(&self.display_handle, &desc);
@@ -234,7 +237,15 @@ impl Ferrite {
         let Some(press) = self.pen.press.take() else {
             return;
         };
+        let at = self.seat.get_pointer().unwrap().current_location();
+        let keys = self.osk_pointer_held();
         self.on_button(BTN_LEFT, false);
+        if !keys {
+            match press {
+                Press::Ours => self.tapped_shell(at),
+                _ => self.tapped(at),
+            }
+        }
         match press {
             Press::Pen(_) => tool.tip_up(time),
             Press::Mouse => self.pen_mouse(BTN_LEFT, ButtonState::Released, time),

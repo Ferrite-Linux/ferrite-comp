@@ -29,6 +29,7 @@ use smithay::{
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 solid::{SolidColorBuffer, SolidColorRenderElement},
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+                texture::{TextureBuffer, TextureRenderElement},
                 utils::RescaleRenderElement,
             },
             gles::GlesRenderer,
@@ -67,6 +68,7 @@ render_elements! {
     Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
     Solid=SolidColorRenderElement,
+    Texture=TextureRenderElement<GlesTexture>,
 }
 
 render_elements! {
@@ -539,6 +541,7 @@ impl Ferrite {
         if let Some(t) = self.night_applied {
             self.apply_night_light(Some(t));
         }
+        self.osk_outputs_changed();
         self.refit_windows();
         // Bring back windows and the pointer that are now off-screen.
         let lost: Vec<_> = self
@@ -605,7 +608,6 @@ impl Ferrite {
 
         // Desktop: redraw the shell and titlebars that changed.
         let focused = self.focused_window();
-        let mut panel_visible = false;
         if self.shell.is_some() {
             let tasks = self
                 .task_windows()
@@ -626,7 +628,10 @@ impl Ferrite {
                 self.run_shell_actions(actions);
             }
             self.update_titlebars();
-            panel_visible = !self.focused_window().is_some_and(|w| wm::is_fullscreen(&w));
+            let panel_visible = !self.focused_window().is_some_and(|w| wm::is_fullscreen(&w));
+            if let Some(shell) = self.shell.as_mut() {
+                shell.set_panel_visible(panel_visible);
+            }
         }
         let decorated: Vec<_> = self
             .space
@@ -635,7 +640,7 @@ impl Ferrite {
             .cloned()
             .collect();
         for i in ready {
-            self.render_head(i, &decorated, panel_visible);
+            self.render_head(i, &decorated);
         }
     }
 
@@ -646,7 +651,6 @@ impl Ferrite {
         &mut self,
         output: &Output,
         decorated: &[smithay::desktop::Window],
-        panel_visible: bool,
         with_cursor: bool,
     ) -> Vec<OutputElement> {
         let locked = self.locked();
@@ -656,10 +660,11 @@ impl Ferrite {
         let cursor = self.cursor_at(pointer_pos);
         let hovered_slot = self.overview_hover();
         let accent = self.config.accent();
-        let snap_preview = self.snap_preview;
+        let snap_preview = self.snap_shown();
         let ssd: Vec<smithay::desktop::Window> = self
             .overview
             .as_ref()
+            .or(self.overview_out.as_ref())
             .map(|o| {
                 o.slots
                     .iter()
@@ -719,28 +724,6 @@ impl Ferrite {
         };
         let plain = |e: FrameElement| OutputElement::Frame(e);
 
-        // A shadow under `r`: its eight pieces from the shadow texture.
-        let shadow = |renderer: &mut GlesRenderer,
-                      tex: &crate::shell::ShadowTex,
-                      r: Rectangle<i32, Logical>|
-         -> Vec<FrameElement> {
-            tex.pieces(r)
-                .into_iter()
-                .filter_map(|(src, dst)| {
-                    MemoryRenderBufferRenderElement::from_buffer(
-                        renderer,
-                        (dst.loc - off).to_f64().to_physical(scale),
-                        &tex.buffer,
-                        None,
-                        Some(src),
-                        Some(dst.size),
-                        Kind::Unspecified,
-                    )
-                    .ok()
-                    .map(FrameElement::Memory)
-                })
-                .collect()
-        };
         let rgba = |hex: u32, a: f32| {
             [
                 ((hex >> 16) & 0xff) as f32 / 255.0 * a,
@@ -798,79 +781,62 @@ impl Ferrite {
             let strength = ((6500.0 - k.clamp(1000, 6500) as f32) / 5500.0) * 0.32;
             elements.push(plain(solid("night", out_geo, rgba(0xff8a1e, strength))));
         }
+        // A picture of ours, at its place or on its way there.
+        let posed = |renderer: &mut GlesRenderer,
+                     buf: &MemoryRenderBuffer,
+                     size: Size<i32, Logical>,
+                     r: Rectangle<f64, Logical>,
+                     alpha: f32|
+         -> Option<OutputElement> {
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (r.loc - off.to_f64()).to_physical(scale),
+                buf,
+                (alpha < 1.0).then_some(alpha),
+                Some(Rectangle::from_size(size.to_f64())),
+                Some(r.size.to_i32_round()),
+                Kind::Unspecified,
+            )
+            .map_err(|e| tracing::warn!("memory element: {e}"))
+            .ok()
+            .map(|e| OutputElement::Frame(FrameElement::Memory(e)))
+        };
         let shell = self.shell.as_ref();
+        // The on-screen keyboard, over everything.
+        if let Some(osk) = self.osk.as_ref()
+            && let Some(at) = osk.place()
+        {
+            let r = Rectangle::new(at, osk.region.rect.size);
+            if r.overlaps(out_geo) && osk.region.rect.overlaps(out_geo) {
+                elements.extend(posed(renderer, &osk.region.buffer, r.size, r.to_f64(), 1.0));
+            }
+        }
         if let Some(lock) = shell.and_then(|s| s.lock.as_ref()) {
             if lock.region.rect.overlaps(out_geo) {
-                elements.extend(
-                    memory(
-                        renderer,
-                        &lock.region.buffer,
-                        lock.region.rect.loc,
-                        None,
-                        Kind::Unspecified,
-                    )
-                    .map(plain),
-                );
+                let r = lock.region.rect.to_f64();
+                elements.extend(posed(
+                    renderer,
+                    &lock.region.buffer,
+                    lock.region.rect.size,
+                    r,
+                    1.0,
+                ));
             }
         } else if let Some(shell) = shell {
-            if let Some((_, r, _)) = shell.osd.as_ref()
-                && r.rect.overlaps(out_geo)
-            {
-                elements.extend(
-                    memory(renderer, &r.buffer, r.rect.loc, None, Kind::Unspecified).map(plain),
-                );
-                elements.extend(
-                    shadow(renderer, &shell.shadows.toast, r.rect)
-                        .into_iter()
-                        .map(plain),
-                );
-            }
-            for t in &shell.toasts {
-                // Sliding in from the right while fading in.
-                let p = crate::shell::Shell::toast_progress(t);
-                let mut loc = t.region.rect.loc;
-                if let Some(p) = p {
-                    loc.x += ((1.0 - p) * 28.0).round() as i32;
+            for p in shell.poses() {
+                if !p.rect.overlaps(out_geo.to_f64()) {
+                    continue;
                 }
-                elements.extend(
-                    memory(renderer, &t.region.buffer, loc, p, Kind::Unspecified).map(plain),
-                );
-                if p.is_none() {
+                elements.extend(posed(renderer, p.buffer, p.size, p.rect, p.alpha));
+                if let Some(tex) = p.shadow {
+                    let at = p.rect.loc - off.to_f64();
+                    let size = p.rect.size.to_i32_round();
                     elements.extend(
-                        shadow(renderer, &shell.shadows.toast, t.region.rect)
+                        shadow(renderer, tex, at, size, scale, p.alpha)
                             .into_iter()
                             .map(plain),
                     );
                 }
-            }
-            if panel_visible {
-                let p = shell.menu_progress();
-                if let Some((_, r)) = shell.menu.as_ref() {
-                    // Rising into place from just above the panel.
-                    let mut loc = r.rect.loc;
-                    if let Some(p) = p {
-                        loc.y += ((1.0 - p) * 12.0).round() as i32;
-                    }
-                    elements
-                        .extend(memory(renderer, &r.buffer, loc, p, Kind::Unspecified).map(plain));
-                    if p.is_none() {
-                        elements.extend(
-                            shadow(renderer, &shell.shadows.menu, r.rect)
-                                .into_iter()
-                                .map(plain),
-                        );
-                    }
-                }
-                elements.extend(
-                    memory(
-                        renderer,
-                        &shell.panel.buffer,
-                        shell.panel.rect.loc,
-                        None,
-                        Kind::Unspecified,
-                    )
-                    .map(plain),
-                );
             }
         }
         if !locked {
@@ -895,103 +861,124 @@ impl Ferrite {
                     .into_iter()
                     .map(plain),
             );
-            if let Some(r) = snap_preview
+            for g in &self.ghosts {
+                if g.on.is_some_and(|o| o != out_geo) {
+                    continue;
+                }
+                let (r, alpha) = g.now();
+                let size: Size<i32, Logical> = r.size.to_i32_round();
+                if !r.overlaps(out_geo.to_f64()) || size.w < 1 || size.h < 1 {
+                    continue;
+                }
+                elements.push(plain(FrameElement::Texture(
+                    TextureRenderElement::from_texture_buffer(
+                        (r.loc - off.to_f64()).to_physical(scale),
+                        &g.picture,
+                        Some(alpha),
+                        Some(Rectangle::from_size(g.full_size().to_f64())),
+                        Some(size),
+                        Kind::Unspecified,
+                    ),
+                )));
+            }
+            if let Some((r, p)) = snap_preview
                 && r.overlaps(out_geo)
             {
                 let inner = Rectangle::new(
                     (r.loc.x + 8, r.loc.y + 8).into(),
-                    (r.size.w - 16, r.size.h - 16).into(),
+                    ((r.size.w - 16).max(1), (r.size.h - 16).max(1)).into(),
                 );
-                elements.push(plain(solid("snap", inner, rgba(accent, 0.28))));
+                elements.push(plain(solid("snap", inner, rgba(accent, 0.28 * p))));
             }
-            if let Some(ov) = self.overview.as_ref() {
-                // The overview: every window shrunk into its slot, the rest dimmed.
-                for (i, (w, slot)) in ov.slots.iter().enumerate() {
+            let shadows = shell.map(|s| &s.shadows);
+            if let Some(ov) = self.overview.as_ref().or(self.overview_out.as_ref()) {
+                // The overview: every window shrunk into its slot, the rest
+                // dimmed. They move there from their places, and back.
+                let p = ov.shown.value();
+                let open = self.overview.is_some();
+                let mut order: Vec<usize> = Vec::new();
+                for w in self.space.elements().rev() {
+                    order.extend(ov.slots.iter().position(|(s, _)| s == w));
+                }
+                order.extend(
+                    (0..ov.slots.len())
+                        .filter(|i| !self.space.elements().any(|w| *w == ov.slots[*i].0)),
+                );
+                let mut rings = Vec::new();
+                for i in order {
+                    let (w, slot) = &ov.slots[i];
                     if !slot.overlaps(out_geo) {
                         continue;
                     }
-                    let Some(geo) = self
-                        .space
-                        .element_geometry(w)
-                        .or_else(|| Some(Rectangle::from_size(w.geometry().size)))
-                    else {
-                        continue;
-                    };
                     let deco = decorated.contains(w) || ssd.contains(w);
                     let tb = if deco { TITLEBAR } else { 0 };
-                    let full_w = geo.size.w.max(1) as f64;
-                    let f = slot.size.w as f64 / full_w;
-                    let origin = phys(slot.loc);
-                    let content_loc = Point::<i32, Logical>::from((slot.loc.x, slot.loc.y + tb))
-                        - w.geometry().loc;
-                    let mut inner: Vec<FrameElement> =
-                        w.render_elements::<FrameElement>(renderer, phys(content_loc), scale, 1.0);
-                    if deco && let Some((_, buf)) = wm::win_state(w).borrow().titlebar.as_ref() {
-                        inner.extend(memory(renderer, buf, slot.loc, None, Kind::Unspecified));
-                    }
-                    elements.extend(inner.into_iter().map(|e| {
-                        OutputElement::Scaled(RescaleRenderElement::from_element(e, origin, f))
-                    }));
-                    let ring = Rectangle::new(
-                        (slot.loc.x - 4, slot.loc.y - 4).into(),
-                        (slot.size.w + 8, slot.size.h + 8).into(),
+                    let shown = self.space.element_geometry(w).map(|g| {
+                        Rectangle::new(
+                            Point::from((g.loc.x, g.loc.y - tb)),
+                            (g.size.w, g.size.h + tb).into(),
+                        )
+                    });
+                    let size = shown.map(|r| r.size).unwrap_or_else(|| {
+                        let s = w.geometry().size;
+                        (s.w, s.h + tb).into()
+                    });
+                    let to = slot.to_f64();
+                    // A minimized one fades in where it goes.
+                    let (from, alpha) = match shown {
+                        Some(r) => (r.to_f64(), 1.0),
+                        None => (to, p as f32),
+                    };
+                    let m = |a: f64, b: f64| crate::anim::mix(a, b, p);
+                    let seen = Rectangle::<f64, Logical>::new(
+                        (m(from.loc.x, to.loc.x), m(from.loc.y, to.loc.y)).into(),
+                        (m(from.size.w, to.size.w), m(from.size.h, to.size.h)).into(),
                     );
-                    if i == ov.selected {
-                        elements.push(plain(solid("ov-sel", ring, rgba(accent, 1.0))));
-                    } else if hovered_slot == Some(i) {
-                        elements.push(plain(solid("ov-hover", ring, rgba(0xffffff, 0.35))));
+                    elements.extend(window_at(
+                        renderer, w, size, deco, seen, off, scale, alpha, shadows,
+                    ));
+                    if open && p > 0.98 {
+                        let ring = Rectangle::new(
+                            (slot.loc.x - 4, slot.loc.y - 4).into(),
+                            (slot.size.w + 8, slot.size.h + 8).into(),
+                        );
+                        if i == ov.selected {
+                            rings.push(plain(solid("ov-sel", ring, rgba(accent, 1.0))));
+                        } else if hovered_slot == Some(i) {
+                            rings.push(plain(solid("ov-hover", ring, rgba(0xffffff, 0.35))));
+                        }
                     }
                 }
-                elements.push(plain(solid("dim", out_geo, rgba(0x000000, 0.55))));
+                elements.extend(rings);
+                elements.push(plain(solid(
+                    "dim",
+                    out_geo,
+                    rgba(0x000000, 0.55 * p as f32),
+                )));
             } else {
                 for w in self.space.elements().rev() {
                     let Some(geo) = self.space.element_geometry(w) else {
                         continue;
                     };
                     let deco = decorated.contains(w);
-                    let full = if deco {
-                        Rectangle::new(
-                            (geo.loc.x, geo.loc.y - TITLEBAR).into(),
-                            (geo.size.w, geo.size.h + TITLEBAR).into(),
-                        )
-                    } else {
-                        geo
+                    let tb = if deco { TITLEBAR } else { 0 };
+                    let full = Rectangle::<i32, Logical>::new(
+                        (geo.loc.x, geo.loc.y - tb).into(),
+                        (geo.size.w, geo.size.h + tb).into(),
+                    );
+                    let anim = wm::win_state(w).borrow().anim;
+                    let (seen, alpha) = match anim {
+                        Some(a) => a.now(full),
+                        None => (full.to_f64(), 1.0),
                     };
-                    if !full.overlaps(out_geo) {
+                    if !seen.overlaps(out_geo.to_f64())
+                        || anim.is_some_and(|a| a.stays_on_screen())
+                            && !out_geo.to_f64().contains(crate::state::center(full))
+                    {
                         continue;
                     }
-                    let progress = crate::workspaces::open_progress(w);
-                    let alpha = progress.unwrap_or(1.0) as f32;
-                    let render_loc =
-                        (geo.loc - w.geometry().loc - off).to_physical_precise_round(scale);
-                    let mut win: Vec<FrameElement> =
-                        w.render_elements::<FrameElement>(renderer, render_loc, scale, alpha);
-                    if deco && let Some((key, buf)) = wm::win_state(w).borrow().titlebar.as_ref() {
-                        let loc = Point::from((geo.loc.x, geo.loc.y - TITLEBAR));
-                        win.extend(memory(renderer, buf, loc, Some(alpha), Kind::Unspecified));
-                        if !key.maximized
-                            && progress.is_none()
-                            && let Some(shell) = shell
-                        {
-                            let tex = if key.active {
-                                &shell.shadows.window
-                            } else {
-                                &shell.shadows.window_inactive
-                            };
-                            win.extend(shadow(renderer, tex, full));
-                        }
-                    }
-                    match progress {
-                        // Opening: fade in and grow from 92% about the middle.
-                        Some(p) => {
-                            let c = phys(crate::state::center(full).to_i32_round());
-                            let f = 0.92 + 0.08 * p;
-                            elements.extend(win.into_iter().map(|e| {
-                                OutputElement::Scaled(RescaleRenderElement::from_element(e, c, f))
-                            }));
-                        }
-                        None => elements.extend(win.into_iter().map(plain)),
-                    }
+                    elements.extend(window_at(
+                        renderer, w, full.size, deco, seen, off, scale, alpha, shadows,
+                    ));
                 }
             }
             elements.extend(
@@ -1001,6 +988,11 @@ impl Ferrite {
             );
         }
         if let Some(shell) = shell {
+            if let Some((old, left)) = shell.old_wallpaper() {
+                for (geo, buf) in old.iter().filter(|(g, _)| *g == out_geo) {
+                    elements.extend(posed(renderer, buf, geo.size, geo.to_f64(), left));
+                }
+            }
             for (geo, buf) in &shell.wallpapers {
                 if *geo == out_geo {
                     elements
@@ -1034,19 +1026,14 @@ impl Ferrite {
         elements
     }
 
-    fn render_head(
-        &mut self,
-        i: usize,
-        decorated: &[smithay::desktop::Window],
-        panel_visible: bool,
-    ) {
+    fn render_head(&mut self, i: usize, decorated: &[smithay::desktop::Window]) {
         let Some(output) = self.udev.as_ref().map(|u| u.heads[i].output.clone()) else {
             return;
         };
         if self.space.output_geometry(&output).is_none() {
             return;
         }
-        let elements = self.head_elements(&output, decorated, panel_visible, true);
+        let elements = self.head_elements(&output, decorated, true);
         let Some(udev) = self.udev.as_mut() else {
             return;
         };
@@ -1093,9 +1080,7 @@ impl Ferrite {
             .filter(|w| self.has_ssd(w))
             .cloned()
             .collect();
-        let panel_visible =
-            self.shell.is_some() && !self.focused_window().is_some_and(|w| wm::is_fullscreen(&w));
-        let elements = self.head_elements(output, &decorated, panel_visible, with_cursor);
+        let elements = self.head_elements(output, &decorated, with_cursor);
         let size = output
             .current_transform()
             .transform_size(output.current_mode()?.size);
@@ -1250,6 +1235,144 @@ impl Ferrite {
         for layer in layer_map_for_output(output).layers() {
             layer.send_frame(output, time, throttle, |_, _| Some(output.clone()));
         }
+    }
+}
+
+/// The shadow under something `size` big at `at` (on the output).
+fn shadow(
+    renderer: &mut GlesRenderer,
+    tex: &crate::shell::ShadowTex,
+    at: Point<f64, Logical>,
+    size: Size<i32, Logical>,
+    scale: Scale<f64>,
+    alpha: f32,
+) -> Vec<FrameElement> {
+    tex.pieces(Rectangle::from_size(size))
+        .into_iter()
+        .filter_map(|(src, dst)| {
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (at + dst.loc.to_f64()).to_physical(scale),
+                &tex.buffer,
+                (alpha < 1.0).then_some(alpha),
+                Some(src),
+                Some(dst.size),
+                Kind::Unspecified,
+            )
+            .ok()
+            .map(FrameElement::Memory)
+        })
+        .collect()
+}
+
+/// A window with its titlebar and shadow, its top left corner at `at`.
+#[allow(clippy::too_many_arguments)]
+fn window_elements(
+    renderer: &mut GlesRenderer,
+    w: &smithay::desktop::Window,
+    size: Size<i32, Logical>,
+    deco: bool,
+    at: Point<f64, Logical>,
+    scale: Scale<f64>,
+    alpha: f32,
+    shadows: Option<&crate::shell::Shadows>,
+) -> Vec<FrameElement> {
+    let tb = if deco { TITLEBAR } else { 0 };
+    let content = at + Point::<i32, Logical>::from((0, tb)).to_f64() - w.geometry().loc.to_f64();
+    let loc = content.to_physical(scale).to_i32_round();
+    let mut out: Vec<FrameElement> = w.render_elements(renderer, loc, scale, alpha);
+    if deco && let Some((key, buf)) = wm::win_state(w).borrow().titlebar.as_ref() {
+        out.extend(
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                at.to_physical(scale),
+                buf,
+                (alpha < 1.0).then_some(alpha),
+                None,
+                None,
+                Kind::Unspecified,
+            )
+            .ok()
+            .map(FrameElement::Memory),
+        );
+        if !key.maximized
+            && let Some(s) = shadows
+        {
+            let tex = if key.active {
+                &s.window
+            } else {
+                &s.window_inactive
+            };
+            out.extend(shadow(renderer, tex, at, size, scale, alpha));
+        }
+    }
+    out
+}
+
+/// The same, stretched to fill `seen` (on the desktop; the output is at
+/// `off`).
+#[allow(clippy::too_many_arguments)]
+fn window_at(
+    renderer: &mut GlesRenderer,
+    w: &smithay::desktop::Window,
+    size: Size<i32, Logical>,
+    deco: bool,
+    seen: Rectangle<f64, Logical>,
+    off: Point<i32, Logical>,
+    scale: Scale<f64>,
+    alpha: f32,
+    shadows: Option<&crate::shell::Shadows>,
+) -> Vec<OutputElement> {
+    let at = seen.loc - off.to_f64();
+    let win = window_elements(renderer, w, size, deco, at, scale, alpha, shadows);
+    let full = size.to_f64();
+    if (seen.size.w - full.w).abs() < 0.01 && (seen.size.h - full.h).abs() < 0.01 {
+        return win.into_iter().map(OutputElement::Frame).collect();
+    }
+    let origin = at.to_physical(scale).to_i32_round();
+    let by = Scale::from((seen.size.w / full.w.max(1.0), seen.size.h / full.h.max(1.0)));
+    win.into_iter()
+        .map(|e| OutputElement::Scaled(RescaleRenderElement::from_element(e, origin, by)))
+        .collect()
+}
+
+impl Ferrite {
+    /// A picture of a window as it is now, with its shadow, and how far that
+    /// reaches around it.
+    pub fn picture_of(
+        &mut self,
+        w: &smithay::desktop::Window,
+        full: Rectangle<i32, Logical>,
+    ) -> Option<(TextureBuffer<GlesTexture>, i32)> {
+        let deco = self.has_ssd(w);
+        let scale = self
+            .output_at(crate::state::center(full))
+            .map_or(1.0, |o| o.current_scale().fractional_scale());
+        let shadows = self.shell.as_ref().map(|s| &s.shadows);
+        let margin = shadows.map_or(0, |s| s.window.pad);
+        let renderer = &mut self.udev.as_mut()?.renderer;
+        // At whole pixels, so the picture is as sharp as the window.
+        let px = scale.ceil() as i32;
+        let s = Scale::from(px as f64);
+        let m = Point::<i32, Logical>::from((margin, margin)).to_f64();
+        let elements = window_elements(renderer, w, full.size, deco, m, s, 1.0, shadows);
+        let (pw, ph) = (
+            (full.size.w + 2 * margin) * px,
+            (full.size.h + 2 * margin) * px,
+        );
+        let mut tex: GlesTexture = renderer
+            .create_buffer(Fourcc::Abgr8888, (pw, ph).into())
+            .ok()?;
+        {
+            let mut fb = renderer.bind(&mut tex).ok()?;
+            let mut damage = OutputDamageTracker::new((pw, ph), s, Transform::Normal);
+            damage
+                .render_output(renderer, &mut fb, 0, &elements, [0.0; 4])
+                .map_err(|e| tracing::warn!("window picture: {e:?}"))
+                .ok()?;
+        }
+        let buffer = TextureBuffer::from_texture(renderer, tex, px, Transform::Normal, None);
+        Some((buffer, margin))
     }
 }
 

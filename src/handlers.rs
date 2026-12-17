@@ -132,6 +132,12 @@ impl SeatHandler for Ferrite {
             .and_then(|f| f.wl_surface())
             .and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client);
+        let surface = focused.and_then(|f| match f {
+            Focus::Surface(s) => Some(s.clone()),
+            Focus::X11(_) => None,
+        });
+        self.text_inputs.set_focus(surface);
+        self.text_field_changed(false);
     }
 }
 delegate_seat!(Ferrite);
@@ -215,6 +221,7 @@ impl XdgShellHandler for Ferrite {
             .find(|w| w.toplevel() == Some(&surface))
             .cloned()
         {
+            self.close_anim(&w);
             self.forget(&w);
             self.space.unmap_elem(&w);
         }
@@ -334,8 +341,17 @@ impl XdgShellHandler for Ferrite {
             .find(|w| w.toplevel() == Some(&surface))
             .cloned();
         if let Some(w) = found {
+            let first = self.unplaced.contains(&w);
             self.unplaced.retain(|u| u != &w);
-            self.space.map_element(w, geo.loc, true);
+            if !first {
+                self.glide_window(&w);
+                self.window_asked(&w, geo.size);
+            }
+            self.space.map_element(w.clone(), geo.loc, true);
+            if first {
+                crate::wm::win_state(&w).borrow_mut().fresh = false;
+                self.open_anim(&w);
+            }
         }
         if surface.is_initial_configure_sent() {
             surface.send_pending_configure();

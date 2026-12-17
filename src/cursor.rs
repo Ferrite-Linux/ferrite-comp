@@ -121,6 +121,9 @@ impl Ferrite {
             CursorImageStatus::Surface(s) if !s.alive() => CursorImageStatus::default_named(),
             c => c.clone(),
         };
+        if self.osk_contains(pos) {
+            return CursorImageStatus::default_named();
+        }
         let Some(shell) = self.shell.as_ref() else {
             return app;
         };

@@ -93,6 +93,9 @@ impl Ferrite {
             return;
         };
         let was_focused = self.focused_window().as_ref() == Some(&w);
+        if self.windows.contains(&w) {
+            self.close_anim(&w);
+        }
         self.forget(&w);
         self.x11_overrides.retain(|e| e != &w);
         self.space.unmap_elem(&w);

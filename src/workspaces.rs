@@ -13,9 +13,6 @@ use smithay::{
 use crate::state::Ferrite;
 use crate::wm::{TITLEBAR, is_maximized, win_state};
 
-/// How long a window takes to appear.
-pub const OPEN_ANIMATION: Duration = Duration::from_millis(180);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Snap {
     Left,
@@ -51,7 +48,11 @@ pub struct Overview {
     /// Each window and where it is drawn (titlebar included).
     pub slots: Vec<(Window, Rectangle<i32, Logical>)>,
     pub selected: usize,
+    /// From the windows' own places (0) to their slots (1).
+    pub shown: crate::anim::Glide,
 }
+
+const OVERVIEW: Duration = Duration::from_millis(280);
 
 impl Ferrite {
     pub fn workspace_count(&self) -> usize {
@@ -88,6 +89,14 @@ impl Ferrite {
             return;
         }
         self.close_overview();
+        // The higher one is on the right.
+        let side = if i > self.workspace { 1.0 } else { -1.0 };
+        let shown: Vec<Window> = self.space.elements().cloned().collect();
+        for w in &shown {
+            if self.windows.contains(w) && self.window_workspace(w) == self.workspace {
+                self.slide_out(w, -side);
+            }
+        }
         for w in self.windows.clone() {
             if self.minimized.contains(&w) {
                 continue;
@@ -95,13 +104,10 @@ impl Ferrite {
             let ws = self.window_workspace(&w);
             if ws == self.workspace {
                 win_state(&w).borrow_mut().last_loc = self.space.element_location(&w);
-                win_state(&w).borrow_mut().opened = None;
+                win_state(&w).borrow_mut().anim = None;
                 self.space.unmap_elem(&w);
             }
         }
-        let transition = (self.config.windows.animations
-            && !self.config.accessibility.reduce_motion)
-            .then(Instant::now);
         self.workspace = i;
         let mut top = None;
         for w in self.windows.clone() {
@@ -113,7 +119,7 @@ impl Ferrite {
                 .last_loc
                 .unwrap_or_else(|| (100, 100).into());
             self.map_window(&w, loc, false);
-            win_state(&w).borrow_mut().opened = transition;
+            self.slide_in(&w, side);
             top = Some(w);
         }
         // The window that was focused here last comes up first.
@@ -153,9 +159,7 @@ impl Ferrite {
     pub fn adopt_window(&mut self, w: &Window) {
         let mut st = win_state(w).borrow_mut();
         st.workspace = self.workspace;
-        if self.config.windows.animations && !self.config.accessibility.reduce_motion {
-            st.opened = Some(Instant::now());
-        }
+        st.fresh = true;
     }
 
     // ---------- snapping ----------
@@ -202,6 +206,7 @@ impl Ferrite {
             }
             st.snapped = Some(side);
         }
+        self.glide_window(window);
         let size = (r.size.w, r.size.h - tb).into();
         let loc: Point<i32, Logical> = (r.loc.x, r.loc.y + tb).into();
         if let Some(t) = window.toplevel() {
@@ -252,6 +257,7 @@ impl Ferrite {
             });
         }
         if let Some(r) = restore {
+            self.glide_window(window);
             self.request_size(window, r.size);
             let loc = at.unwrap_or(r.loc);
             self.map_window(window, loc, true);
@@ -363,12 +369,27 @@ impl Ferrite {
             .focused_window()
             .and_then(|f| slots.iter().position(|(w, _)| *w == f))
             .unwrap_or(0);
-        self.overview = Some(Overview { slots, selected });
+        // Opened again while closing: from where the windows are.
+        let mut shown = match self.overview_out.take() {
+            Some(o) => o.shown,
+            None => crate::anim::Glide::at(0.0),
+        };
+        shown.set(1.0, self.motion(OVERVIEW));
+        self.overview = Some(Overview {
+            slots,
+            selected,
+            shown,
+        });
         self.needs_redraw = true;
     }
 
     pub fn close_overview(&mut self) {
-        if self.overview.take().is_some() {
+        if let Some(mut o) = self.overview.take() {
+            let time = self.motion(OVERVIEW);
+            if !time.is_zero() && !self.locked() {
+                o.shown.set(0.0, time);
+                self.overview_out = Some(o);
+            }
             self.needs_redraw = true;
         }
     }
@@ -522,19 +543,6 @@ impl Ferrite {
             );
         }
     }
-}
-
-/// How far a window's opening animation is (0..1); None when done.
-pub fn open_progress(w: &Window) -> Option<f64> {
-    let mut st = win_state(w).borrow_mut();
-    let t = st.opened?;
-    let p = t.elapsed().as_secs_f64() / OPEN_ANIMATION.as_secs_f64();
-    if p >= 1.0 {
-        st.opened = None;
-        return None;
-    }
-    // Ease out.
-    Some(1.0 - (1.0 - p).powi(3))
 }
 
 /// Night light colour multipliers (r, g, b) for a temperature in kelvin.

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
+        PointerMotionEvent,
     },
     input::{
         keyboard::{FilterResult, keysyms, xkb},
@@ -146,6 +147,9 @@ impl Ferrite {
                         .unwrap_or_else(|| event.amount_v120(axis).unwrap_or(0.0) * 15.0 / 120.0)
                 };
                 let pos = self.seat.get_pointer().unwrap().current_location();
+                if self.osk_contains(pos) {
+                    return;
+                }
                 if let Some(shell) = self.shell.as_mut()
                     && shell.contains(pos)
                 {
@@ -153,7 +157,12 @@ impl Ferrite {
                         return;
                     }
                     if let Some((_, r)) = shell.menu.as_mut() {
-                        r.input.scroll += amount(Axis::Vertical) as f32;
+                        let by = amount(Axis::Vertical) as f32;
+                        if source == AxisSource::Wheel {
+                            r.wheel.turn(by);
+                        } else {
+                            r.input.scroll += by;
+                        }
                         r.dirty = true;
                         self.needs_redraw = true;
                     }
@@ -198,13 +207,20 @@ impl Ferrite {
     }
 
     fn on_key<I: InputBackend>(&mut self, event: I::KeyboardKeyEvent) {
+        if event.state() == KeyState::Pressed {
+            self.real_key();
+        }
+        self.key_event(event.key_code(), event.state(), Event::time_msec(&event));
+    }
+
+    /// A key went down or up, on a keyboard or the one on the screen.
+    pub fn key_event(&mut self, code: Keycode, key_state: KeyState, time: u32) {
         let serial = SERIAL_COUNTER.next_serial();
-        let time = Event::time_msec(&event);
-        let pressed = event.state() == KeyState::Pressed;
+        let pressed = key_state == KeyState::Pressed;
         let action = self.seat.get_keyboard().unwrap().input::<Action, _>(
             self,
-            event.key_code(),
-            event.state(),
+            code,
+            key_state,
             serial,
             time,
             |state, mods, handle| {
@@ -602,7 +618,7 @@ impl Ferrite {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if self.locked() || self.selecting_screenshot() {
+        if self.locked() || self.selecting_screenshot() || self.osk_contains(pos) {
             return None;
         }
         if self.grab.is_some() || self.shell.as_ref().is_some_and(|s| s.contains(pos)) {
@@ -656,6 +672,16 @@ impl Ferrite {
             return false;
         }
         let pos = self.seat.get_pointer().unwrap().current_location();
+        if pressed && self.osk_contains(pos) {
+            if button == BTN_LEFT {
+                self.osk_down(crate::osk::POINTER, pos);
+            }
+            return false;
+        }
+        if !pressed && button == BTN_LEFT && self.osk_pointer_held() {
+            self.osk_up(crate::osk::POINTER);
+            return false;
+        }
         if !self.desktop() {
             if pressed {
                 let hit = self.hit(pos).map(|h| h.window);
@@ -842,6 +868,7 @@ impl Ferrite {
                     }
                 }
                 ShellAction::Overview => self.toggle_overview(),
+                ShellAction::Keyboard => self.toggle_osk(),
                 ShellAction::TogglePin(id) => {
                     let mut cfg = self.config.clone();
                     let f = &mut cfg.launcher.favorites;

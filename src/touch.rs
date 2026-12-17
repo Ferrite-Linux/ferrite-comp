@@ -28,12 +28,15 @@ enum Target {
     Shell(Point<f64, Logical>),
     /// Works as the left mouse button.
     Button,
+    /// On the on-screen keyboard.
+    Keys,
     /// Nothing until it's lifted.
     Nothing,
 }
 
 struct Finger {
     target: Target,
+    start: Point<f64, Logical>,
     at: Point<f64, Logical>,
 }
 
@@ -61,6 +64,9 @@ impl Ferrite {
         match (any, self.seat.get_touch()) {
             (true, None) => {
                 self.seat.add_touch();
+                if let Some(shell) = self.shell.as_mut() {
+                    shell.set_touch(true);
+                }
                 tracing::info!("touchscreen found");
             }
             (false, Some(_)) => {
@@ -72,7 +78,7 @@ impl Ferrite {
     }
 
     /// The screen that touchscreens and pens are part of: the built-in one.
-    fn touch_output(&self) -> Option<Output> {
+    pub fn touch_output(&self) -> Option<Output> {
         self.space
             .outputs()
             .find(|o| {
@@ -128,13 +134,20 @@ impl Ferrite {
                 self.pointer_moved(at, e.time_msec());
                 self.on_button(BTN_LEFT, true);
             }
+            Target::Keys => self.osk_down(id(slot), at),
             Target::Nothing => {}
         }
-        self.touches.fingers.insert(slot, Finger { target, at });
+        let start = at;
+        self.touches
+            .fingers
+            .insert(slot, Finger { target, start, at });
     }
 
     /// What a finger going down at `at` will do. Gives the window there focus.
     fn touch_target(&mut self, at: Point<f64, Logical>) -> Target {
+        if self.osk_contains(at) {
+            return Target::Keys;
+        }
         // The hand holding the pen.
         if self.pen.near() || self.touches.uses(Target::Button) {
             return Target::Nothing;
@@ -195,7 +208,7 @@ impl Ferrite {
                 self.needs_redraw = true;
             }
             Target::Button => self.pointer_moved(at, e.time_msec()),
-            Target::Nothing => {}
+            Target::Keys | Target::Nothing => {}
         }
     }
 
@@ -214,13 +227,19 @@ impl Ferrite {
                     };
                     touch.up(self, &event);
                 }
+                let d = finger.at - finger.start;
+                if d.x.abs() + d.y.abs() < 16.0 {
+                    self.tapped(finger.at);
+                }
             }
             Target::Shell(start) => {
                 if let Some(shell) = self.shell.as_mut() {
                     shell.touch_up(start, id(slot), Instant::now());
                 }
+                self.tapped_shell(finger.at);
             }
             Target::Button => self.touch_release(),
+            Target::Keys => self.osk_up(id(slot)),
             Target::Nothing => {}
         }
         self.needs_redraw = true;
@@ -243,7 +262,10 @@ impl Ferrite {
         if fingers.values().any(|f| f.target == Target::Button) {
             self.touch_release();
         }
-        for f in fingers.values() {
+        for (slot, f) in &fingers {
+            if f.target == Target::Keys {
+                self.osk_up(id(*slot));
+            }
             if let (Target::Shell(start), Some(shell)) = (f.target, self.shell.as_mut()) {
                 shell.touch_cancel(start);
             }

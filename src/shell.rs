@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
-    utils::{Logical, Point, Rectangle, Transform},
+    utils::{Logical, Point, Rectangle, Size, Transform},
 };
 
 use ferrite_ui::theme::text;
@@ -19,6 +19,7 @@ use ferrite_ui::{
     canvas, elevation, paint, radius, size, space,
 };
 
+use crate::anim::Glide;
 use crate::apps::{self, AppEntry};
 use crate::notify::{Closed, Note};
 use crate::wm::{self, Part, TITLEBAR, TitlebarKey};
@@ -67,6 +68,8 @@ pub enum Action {
     /// Right-click on a tray icon without a menu.
     TraySecondary(String),
     Overview,
+    /// Show or hide the on-screen keyboard.
+    Keyboard,
     /// Pin an app to (or unpin it from) the launcher's favourites.
     TogglePin(String),
 }
@@ -99,6 +102,7 @@ pub struct Region {
     pub input: Input,
     press: Option<(f32, f32)>,
     touch: ferrite_ui::Touch,
+    pub wheel: ferrite_ui::Wheel,
     pub dirty: bool,
     last_draw: Instant,
 }
@@ -107,6 +111,8 @@ thread_local! {
     /// Pixels per logical pixel for the shell's own drawing: the primary
     /// display's scale, rounded up (the GPU scales down from there).
     static SCALE: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
+    /// Nothing in the shell moves (reduced motion).
+    static STILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn shell_scale() -> i32 {
@@ -132,6 +138,7 @@ impl Region {
             input: Input::default(),
             press: None,
             touch: Default::default(),
+            wheel: Default::default(),
             dirty: true,
             last_draw: Instant::now(),
         }
@@ -139,6 +146,10 @@ impl Region {
 
     pub fn contains(&self, p: Point<f64, Logical>) -> bool {
         self.rect.to_f64().contains(p)
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
     }
 
     pub fn local(&self, p: Point<f64, Logical>) -> (f32, f32) {
@@ -170,7 +181,7 @@ impl Region {
 
     /// Draw with `f` (twice if there was input, so the result of a click
     /// shows right away), then upload.
-    fn draw(
+    pub fn draw(
         &mut self,
         text: &mut TextEngine,
         theme: &Theme,
@@ -187,6 +198,10 @@ impl Region {
             self.rect.size.h.max(1) as u32 * k as u32,
         );
         ferrite_ui::canvas::set_scale(k as f32);
+        self.mem.motion.still = STILL.with(|s| s.get());
+        if self.wheel.busy() {
+            self.input.scroll += self.wheel.step();
+        }
         let passes = if self.input.has_events() { 2 } else { 1 };
         for _ in 0..passes {
             let mut clicks = Clicks {
@@ -216,13 +231,14 @@ impl Region {
             mem.copy_from_slice(pixels);
             Ok::<_, ()>(vec![Rectangle::from_size((w as i32, h as i32).into())])
         });
-        self.dirty = self.touch.frame_done(&mut self.input);
+        self.dirty = self.touch.frame_done(&mut self.input) || self.wheel.busy();
         self.last_draw = Instant::now();
     }
 
     /// Something in it animates (caret, spinner) and is due for a frame.
     fn wants_frame(&self) -> bool {
-        self.mem.animating && self.last_draw.elapsed() >= Duration::from_millis(100)
+        self.mem.motion.moving
+            || self.mem.animating && self.last_draw.elapsed() >= Duration::from_millis(100)
     }
 }
 
@@ -276,15 +292,30 @@ pub struct Shell {
     theme: Theme,
     /// The lock screen's backdrop is always dark, so its text is light in the
     /// light style too.
-    lock_theme: Theme,
+    pub lock_theme: Theme,
     pub panel: Region,
+    /// How much of the panel shows: it goes down for a full-screen app.
+    panel_slide: Glide,
+    /// Where the task buttons are, on the panel.
+    task_rects: Vec<Rect>,
+    /// There's a touchscreen or a pen: the panel has a keyboard button.
+    touch_there: bool,
+    /// The on-screen keyboard, while it's up.
+    keyboard: Option<Rectangle<i32, Logical>>,
+    /// Parts that just closed, on their way out.
+    leaving: Vec<Leaving>,
+    osd_since: Option<Instant>,
+    /// The wallpaper before this one, fading out.
+    old_wallpapers: Option<(Vec<Wallpaper>, Instant)>,
     pub menu: Option<(Menu, Region)>,
     /// When the open menu appeared, while its animation runs.
     menu_opened: Option<Instant>,
+    /// Just opened and not drawn yet: it starts to move once it is.
+    menu_new: bool,
     /// Menus and notifications slide in (off with reduce motion).
     animate: bool,
     /// One per output.
-    pub wallpapers: Vec<(Rectangle<i32, Logical>, MemoryRenderBuffer)>,
+    pub wallpapers: Vec<Wallpaper>,
     wallpaper_name: String,
     daylight: bool,
     layout: ferrite_config::PanelLayout,
@@ -323,6 +354,33 @@ pub struct Shell {
     pub allowed_apps: Vec<String>,
 }
 
+/// A screen and the picture on it.
+pub type Wallpaper = (Rectangle<i32, Logical>, MemoryRenderBuffer);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Piece {
+    Menu,
+    Toast,
+    Osd,
+    Lock,
+}
+
+struct Leaving {
+    what: Piece,
+    region: Region,
+    since: Instant,
+}
+
+/// Something of the shell's as it's seen right now.
+pub struct Pose<'a> {
+    pub buffer: &'a MemoryRenderBuffer,
+    /// The size it was drawn for.
+    pub size: Size<i32, Logical>,
+    pub rect: Rectangle<f64, Logical>,
+    pub alpha: f32,
+    pub shadow: Option<&'a ShadowTex>,
+}
+
 pub struct Shadows {
     pub window: ShadowTex,
     pub window_inactive: ShadowTex,
@@ -347,6 +405,8 @@ pub struct Toast {
     until: Option<Instant>,
     /// When it appeared, while it slides in.
     shown: Option<Instant>,
+    /// Its height on the screen, as the ones above come and go.
+    y: Glide,
 }
 
 pub struct LockScreen {
@@ -377,13 +437,38 @@ fn draw_icon(ui: &mut Ui, img: Option<&Arc<Image>>, name: &str, r: Rect) {
     }
 }
 
-const MENU_ANIMATION: Duration = Duration::from_millis(170);
-const TOAST_ANIMATION: Duration = Duration::from_millis(260);
+const MENU_ANIMATION: Duration = Duration::from_millis(240);
+const TOAST_ANIMATION: Duration = Duration::from_millis(340);
+const LEAVE_ANIMATION: Duration = Duration::from_millis(170);
+const UNLOCK_ANIMATION: Duration = Duration::from_millis(380);
+const PANEL_ANIMATION: Duration = Duration::from_millis(320);
+const WALLPAPER_ANIMATION: Duration = Duration::from_millis(600);
 
 /// Eased progress (0..1) of an animation that started at `start`.
 fn ease(start: Instant, length: Duration) -> Option<f32> {
     let p = start.elapsed().as_secs_f32() / length.as_secs_f32();
-    (p < 1.0).then(|| 1.0 - (1.0 - p).powi(3))
+    (p < 1.0).then(|| crate::anim::ease_out(p as f64) as f32)
+}
+
+fn leave_time(what: Piece) -> Duration {
+    if what == Piece::Lock {
+        UNLOCK_ANIMATION
+    } else {
+        LEAVE_ANIMATION
+    }
+}
+
+/// `r` at `by` of its size, its bottom edge `down` below its place.
+fn posed(r: Rectangle<i32, Logical>, by: f64, down: f64) -> Rectangle<f64, Logical> {
+    let (w, h) = (r.size.w as f64 * by, r.size.h as f64 * by);
+    Rectangle::new(
+        (
+            r.loc.x as f64 + (r.size.w as f64 - w) / 2.0,
+            r.loc.y as f64 + r.size.h as f64 - h + down,
+        )
+            .into(),
+        (w, h).into(),
+    )
 }
 
 impl Shell {
@@ -393,8 +478,16 @@ impl Shell {
             theme: Theme::default(),
             lock_theme: Theme::default(),
             panel: Region::new(Rectangle::default()),
+            panel_slide: Glide::at(0.0),
+            task_rects: Vec::new(),
+            touch_there: false,
+            keyboard: None,
+            leaving: Vec::new(),
+            osd_since: None,
+            old_wallpapers: None,
             menu: None,
             menu_opened: None,
+            menu_new: false,
             animate: true,
             wallpapers: Vec::new(),
             wallpaper_name: String::new(),
@@ -438,6 +531,7 @@ impl Shell {
         let a = &cfg.accessibility;
         self.lock_theme = Theme::for_settings(cfg.accent(), false, a.high_contrast, a.large_text);
         self.animate = cfg.windows.animations && !cfg.accessibility.reduce_motion;
+        STILL.with(|s| s.set(!self.animate));
         self.sounds = cfg.notifications.sounds;
         self.dnd = cfg.notifications.do_not_disturb;
         self.night = cfg.night_light.enabled;
@@ -660,12 +754,14 @@ impl Shell {
                     region: Region::new(Rectangle::default()),
                     until,
                     shown: self.animate.then(Instant::now),
+                    y: Glide::at(0.0),
                 },
             );
             while self.toasts.len() > MAX_TOASTS {
                 let old = self.toasts.pop().unwrap();
                 self.events
                     .push(Action::NoteGone(old.note.id, Closed::Dismissed));
+                self.leave(Piece::Toast, old.region);
             }
         }
         self.layout_toasts();
@@ -674,20 +770,27 @@ impl Shell {
     /// The app closed a notification. True if it was showing.
     pub fn close_note(&mut self, id: u32) -> bool {
         let before = self.toasts.len();
-        self.toasts.retain(|t| t.note.id != id);
-        self.layout_toasts();
+        self.drop_toasts(|t| t.note.id == id);
         self.toasts.len() != before
     }
 
     fn layout_toasts(&mut self) {
         let x = self.primary.loc.x + self.primary.size.w - TOAST_WIDTH - MARGIN - 4;
         let mut y = self.primary.loc.y + MARGIN + 4;
+        let time = if self.animate {
+            TOAST_ANIMATION
+        } else {
+            Duration::ZERO
+        };
         for t in &mut self.toasts {
             let h = toast_height(&t.note);
             let rect = Rectangle::new((x, y).into(), (TOAST_WIDTH, h).into());
-            if t.region.rect != rect {
+            if t.region.rect.size != rect.size {
                 t.region = Region::new(rect);
+                t.y = Glide::at(y as f64);
             }
+            t.region.rect.loc = rect.loc;
+            t.y.set(y as f64, time);
             y += h + MARGIN;
         }
     }
@@ -708,7 +811,30 @@ impl Shell {
 
     /// Something is moving: keep drawing frames. Forgets finished animations.
     pub fn animating(&mut self) -> bool {
-        let was = self.menu_opened.is_some() || self.toasts.iter().any(|t| t.shown.is_some());
+        let mut was = self.menu_opened.is_some()
+            || self.toasts.iter().any(|t| t.shown.is_some())
+            || !self.leaving.is_empty()
+            || self.osd_since.is_some()
+            || self.old_wallpapers.is_some();
+        was |= self.panel_slide.tick();
+        for t in &mut self.toasts {
+            was |= t.y.tick();
+        }
+        self.leaving
+            .retain(|l| ease(l.since, leave_time(l.what)).is_some());
+        if self
+            .osd_since
+            .is_some_and(|t| ease(t, MENU_ANIMATION).is_none())
+        {
+            self.osd_since = None;
+        }
+        if self
+            .old_wallpapers
+            .as_ref()
+            .is_some_and(|(_, t)| ease(*t, WALLPAPER_ANIMATION).is_none())
+        {
+            self.old_wallpapers = None;
+        }
         if self.menu_progress().is_none() {
             self.menu_opened = None;
         }
@@ -721,16 +847,213 @@ impl Shell {
         was
     }
 
+    fn leave(&mut self, what: Piece, region: Region) {
+        if self.animate && region.rect.size.w > 0 {
+            self.leaving.push(Leaving {
+                what,
+                region,
+                since: Instant::now(),
+            });
+        }
+    }
+
+    /// Toasts for which `gone` says so slide out.
+    fn drop_toasts(&mut self, gone: impl Fn(&Toast) -> bool) {
+        let (out, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.toasts)
+            .into_iter()
+            .partition(|t| gone(t));
+        self.toasts = stay;
+        for t in out {
+            self.leave(Piece::Toast, t.region);
+        }
+        self.layout_toasts();
+    }
+
+    /// The panel goes out of the way of a full-screen app and comes back.
+    pub fn set_panel_visible(&mut self, visible: bool) {
+        let time = if self.animate {
+            PANEL_ANIMATION
+        } else {
+            Duration::ZERO
+        };
+        self.panel_slide.set(if visible { 1.0 } else { 0.0 }, time);
+    }
+
+    fn on_panel(&self, p: Point<f64, Logical>) -> bool {
+        self.panel_slide.goal() == 1.0 && self.panel.contains(p)
+    }
+
+    pub fn set_touch(&mut self, there: bool) {
+        self.touch_there = there;
+        self.panel.dirty = true;
+    }
+
+    /// Where the button of task `i` is on the desktop.
+    pub fn task_rect(&self, i: usize) -> Option<Rectangle<f64, Logical>> {
+        let r = self.task_rects.get(i)?;
+        let p = self.panel.rect.loc;
+        Some(Rectangle::new(
+            (p.x as f64 + r.x as f64, p.y as f64 + r.y as f64).into(),
+            (r.w as f64, r.h as f64).into(),
+        ))
+    }
+
+    /// The on-screen keyboard is up, there, or away: make room.
+    pub fn set_keyboard(&mut self, rect: Option<Rectangle<i32, Logical>>) {
+        self.keyboard = rect;
+        self.panel.dirty = true;
+        if let Some(m) = self.menu_open() {
+            let rect = self.menu_rect(m);
+            if let Some((_, r)) = self.menu.as_mut()
+                && r.rect != rect
+            {
+                let mut region = Region::new(rect);
+                region.mem.focus = r.mem.focus;
+                *r = region;
+            }
+        }
+        if let Some(l) = self.lock.as_mut() {
+            l.region.dirty = true;
+        }
+    }
+
+    /// Is there a text field of ours that the keyboard goes to?
+    pub fn has_text_field(&self) -> bool {
+        self.lock.is_some() || self.menu_open() == Some(Menu::Launcher)
+    }
+
+    /// Is `p` on it? (The lock screen is there for its password.)
+    pub fn field_at(&self, p: Point<f64, Logical>) -> bool {
+        if self.lock.is_some() {
+            return true;
+        }
+        match &self.menu {
+            Some((Menu::Launcher, r)) => {
+                r.contains(p) && r.local(p).1 < space::M + size::CONTROL + 8.0
+            }
+            _ => false,
+        }
+    }
+
+    /// Everything of the shell's that's over the windows, front to back.
+    pub fn poses(&self) -> Vec<Pose<'_>> {
+        let mut out = Vec::new();
+        for l in self.leaving.iter().filter(|l| l.what == Piece::Lock) {
+            let p = ease(l.since, UNLOCK_ANIMATION).unwrap_or(1.0);
+            let mut rect = l.region.rect.to_f64();
+            rect.loc.y -= rect.size.h * 0.25 * p as f64;
+            out.push(Pose {
+                buffer: &l.region.buffer,
+                size: l.region.rect.size,
+                rect,
+                alpha: 1.0 - p,
+                shadow: None,
+            });
+        }
+        let gone = |l: &Leaving| {
+            let t = l.since.elapsed().as_secs_f64() / LEAVE_ANIMATION.as_secs_f64();
+            crate::anim::ease_in(t)
+        };
+        if let Some((_, r, _)) = self.osd.as_ref() {
+            let p = self
+                .osd_since
+                .and_then(|t| ease(t, MENU_ANIMATION))
+                .unwrap_or(1.0);
+            out.push(Pose {
+                buffer: &r.buffer,
+                size: r.rect.size,
+                rect: posed(r.rect, 0.9 + 0.1 * p as f64, (1.0 - p as f64) * 24.0),
+                alpha: p,
+                shadow: Some(&self.shadows.toast),
+            });
+        }
+        for t in &self.toasts {
+            // Sliding in from beyond the edge.
+            let p = Self::toast_progress(t).unwrap_or(1.0);
+            let mut rect = t.region.rect.to_f64();
+            rect.loc.y = t.y.value();
+            rect.loc.x += (1.0 - p as f64) * (TOAST_WIDTH + MARGIN) as f64 * 0.6;
+            out.push(Pose {
+                buffer: &t.region.buffer,
+                size: t.region.rect.size,
+                rect,
+                alpha: p,
+                shadow: Some(&self.shadows.toast),
+            });
+        }
+        for l in &self.leaving {
+            let p = gone(l);
+            let (rect, shadow) = match l.what {
+                Piece::Lock => continue,
+                Piece::Menu => (
+                    posed(l.region.rect, 1.0 - 0.05 * p, 16.0 * p),
+                    &self.shadows.menu,
+                ),
+                Piece::Osd => (
+                    posed(l.region.rect, 1.0 - 0.08 * p, 16.0 * p),
+                    &self.shadows.toast,
+                ),
+                Piece::Toast => {
+                    let mut r = l.region.rect.to_f64();
+                    r.loc.x += p * (TOAST_WIDTH + MARGIN) as f64 * 0.6;
+                    (r, &self.shadows.toast)
+                }
+            };
+            out.push(Pose {
+                buffer: &l.region.buffer,
+                size: l.region.rect.size,
+                rect,
+                alpha: 1.0 - p as f32,
+                shadow: Some(shadow),
+            });
+        }
+        let up = self.panel_slide.value();
+        if let Some((_, r)) = self.menu.as_ref()
+            && up > 0.0
+            && !self.menu_new
+        {
+            // Growing out of the panel.
+            let p = self.menu_progress().unwrap_or(1.0);
+            out.push(Pose {
+                buffer: &r.buffer,
+                size: r.rect.size,
+                rect: posed(r.rect, 0.93 + 0.07 * p as f64, (1.0 - p as f64) * 26.0),
+                alpha: p,
+                shadow: Some(&self.shadows.menu),
+            });
+        }
+        if up > 0.0 {
+            let mut rect = self.panel.rect.to_f64();
+            rect.loc.y += (rect.size.h * (1.0 - up)).round();
+            out.push(Pose {
+                buffer: &self.panel.buffer,
+                size: self.panel.rect.size,
+                rect,
+                alpha: 1.0,
+                shadow: None,
+            });
+        }
+        out
+    }
+
+    /// The wallpaper that's fading out, and how much of it is left.
+    pub fn old_wallpaper(&self) -> Option<(&[Wallpaper], f32)> {
+        let (w, since) = self.old_wallpapers.as_ref()?;
+        let p = since.elapsed().as_secs_f32() / WALLPAPER_ANIMATION.as_secs_f32();
+        (p < 1.0).then_some((w.as_slice(), 1.0 - p))
+    }
+
     pub fn toggle_menu(&mut self, menu: Menu) {
         if self.menu_open() == Some(menu) {
-            self.menu = None;
+            self.close_menu();
         } else {
             self.open_menu(menu);
         }
         self.panel.dirty = true;
     }
 
-    fn open_menu(&mut self, menu: Menu) {
+    /// Where `menu` goes: above the panel, and above the keyboard if it's up.
+    fn menu_rect(&self, menu: Menu) -> Rectangle<i32, Logical> {
         let p = self.panel.rect;
         let (w, h) = match menu {
             Menu::Launcher => LAUNCHER_SIZE,
@@ -761,14 +1084,28 @@ impl Shell {
                 (p.loc.x + right - w + 4).clamp(p.loc.x + MARGIN, p.loc.x + p.size.w - w - MARGIN)
             }
         };
+        let bottom = self
+            .keyboard
+            .filter(|k| k.overlaps(self.primary))
+            .map_or(p.loc.y, |k| k.loc.y.min(p.loc.y));
+        let h = h.min(bottom - self.primary.loc.y - 2 * MARGIN).max(100);
+        Rectangle::new((x, bottom - MARGIN - h).into(), (w, h).into())
+    }
+
+    fn open_menu(&mut self, menu: Menu) {
         if menu == Menu::Calendar {
             self.month_offset = 0;
         }
         if menu == Menu::Launcher {
             self.recent = recent_files();
         }
-        let h = h.min(p.loc.y - self.primary.loc.y - 2 * MARGIN).max(100);
-        let rect = Rectangle::new((x, p.loc.y - MARGIN - h).into(), (w, h).into());
+        let rect = self.menu_rect(menu);
+        // Another one was open: it goes while this one comes.
+        if let Some((old, r)) = self.menu.take()
+            && old != menu
+        {
+            self.leave(Piece::Menu, r);
+        }
         let mut region = Region::new(rect);
         if menu == Menu::Launcher {
             self.apps = apps::load();
@@ -777,11 +1114,13 @@ impl Shell {
             region.mem.focus = Some(ferrite_ui::ui::id("Search"));
         }
         self.menu = Some((menu, region));
-        self.menu_opened = self.animate.then(Instant::now);
+        self.menu_new = true;
     }
 
     pub fn close_menu(&mut self) {
-        if self.menu.take().is_some() {
+        if let Some((_, r)) = self.menu.take() {
+            self.leave(Piece::Menu, r);
+            self.menu_opened = None;
             self.panel.dirty = true;
         }
     }
@@ -824,7 +1163,10 @@ impl Shell {
                 }
                 *u = until;
             }
-            _ => self.osd = Some((osd, Region::new(rect), until)),
+            _ => {
+                self.osd = Some((osd, Region::new(rect), until));
+                self.osd_since = self.animate.then(Instant::now);
+            }
         }
     }
 
@@ -850,7 +1192,7 @@ impl Shell {
         {
             r.input.secondary = true;
             r.dirty = true;
-        } else if self.panel.contains(p) {
+        } else if self.on_panel(p) {
             self.panel.input.secondary = true;
             self.panel.dirty = true;
         }
@@ -859,7 +1201,7 @@ impl Shell {
     /// Is `p` on the shell (panel, an open menu, a toast)?
     pub fn contains(&self, p: Point<f64, Logical>) -> bool {
         self.lock.is_some()
-            || self.panel.contains(p)
+            || self.on_panel(p)
             || self.menu.as_ref().is_some_and(|(_, r)| r.contains(p))
             || self.toasts.iter().any(|t| t.region.contains(p))
     }
@@ -899,7 +1241,7 @@ impl Shell {
         {
             r.button(pressed);
         }
-        if self.panel.contains(p) || !pressed {
+        if self.on_panel(p) || !pressed {
             self.panel.button(pressed);
         }
         for t in &mut self.toasts {
@@ -911,6 +1253,7 @@ impl Shell {
 
     /// The part of the shell at `p` that a finger works.
     fn touched(&mut self, p: Point<f64, Logical>) -> Option<&mut Region> {
+        let on_panel = self.on_panel(p);
         if let Some(l) = self.lock.as_mut() {
             return Some(&mut l.region);
         }
@@ -919,7 +1262,7 @@ impl Shell {
         {
             return Some(r);
         }
-        if self.panel.contains(p) {
+        if on_panel {
             return Some(&mut self.panel);
         }
         self.toasts
@@ -994,6 +1337,9 @@ impl Shell {
             return false;
         }
         self.wallpaper_name = name.into();
+        if self.animate && !self.wallpapers.is_empty() {
+            self.old_wallpapers = Some((self.wallpapers.clone(), Instant::now()));
+        }
         for (r, buf) in &mut self.wallpapers {
             *buf = wallpaper(r.size.w, r.size.h, name);
         }
@@ -1018,17 +1364,22 @@ impl Shell {
         }
         let before = self.toasts.len();
         let t0 = Instant::now();
-        let events = &mut self.events;
-        self.toasts.retain(|t| {
-            // Keep a toast while the pointer is on it.
-            let expired = t.until.is_some_and(|u| t0 >= u) && t.region.input.pointer.is_none();
-            if expired {
-                events.push(Action::NoteGone(t.note.id, Closed::Expired));
-            }
-            !expired
-        });
+        // Keep a toast while the pointer is on it.
+        let expired =
+            |t: &Toast| t.until.is_some_and(|u| t0 >= u) && t.region.input.pointer.is_none();
+        let ids: Vec<u32> = self
+            .toasts
+            .iter()
+            .filter(|t| expired(t))
+            .map(|t| t.note.id)
+            .collect();
+        if !ids.is_empty() {
+            self.drop_toasts(expired);
+        }
+        for id in ids {
+            self.events.push(Action::NoteGone(id, Closed::Expired));
+        }
         if self.toasts.len() != before {
-            self.layout_toasts();
             redraw = true;
         }
         if let Some(l) = self.lock.as_mut()
@@ -1036,7 +1387,9 @@ impl Shell {
         {
             match rx.try_recv() {
                 Ok(true) => {
-                    self.lock = None;
+                    if let Some(l) = self.lock.take() {
+                        self.leave(Piece::Lock, l.region);
+                    }
                     self.events.push(Action::Unlocked);
                     self.panel.dirty = true;
                     redraw = true;
@@ -1055,7 +1408,9 @@ impl Shell {
             .as_ref()
             .is_some_and(|(_, _, until)| Instant::now() >= *until)
         {
-            self.osd = None;
+            if let Some((_, r, _)) = self.osd.take() {
+                self.leave(Piece::Osd, r);
+            }
             redraw = true;
         }
         // Fingers held still, and flicked lists.
@@ -1069,7 +1424,10 @@ impl Shell {
         {
             r.dirty |= r.touch.tick(&mut r.input, t0);
         }
-        // Carets and spinners.
+        // Carets, spinners and what's on its way somewhere.
+        if self.lock.is_none() && self.panel.wants_frame() {
+            self.panel.dirty = true;
+        }
         if let Some(l) = self.lock.as_mut() {
             if l.region.wants_frame() {
                 l.region.dirty = true;
@@ -1110,6 +1468,10 @@ impl Shell {
                 let date = now.format("%A %-d %B").to_string();
                 let clock = &self.clock;
                 let busy = checking.is_some();
+                let covered = self
+                    .keyboard
+                    .filter(|k| k.overlaps(region.rect))
+                    .map_or(0, |k| region.rect.loc.y + region.rect.size.h - k.loc.y);
                 region.draw(
                     &mut self.text,
                     &self.lock_theme,
@@ -1124,6 +1486,7 @@ impl Shell {
                             password,
                             error,
                             busy,
+                            covered as f32,
                             &mut submit,
                         )
                     },
@@ -1146,7 +1509,10 @@ impl Shell {
             self.panel.dirty = true;
         }
         let layout = self.layout;
+        let keyboard = self.keyboard.is_some();
+        let touch_there = self.touch_there;
         let Shell {
+            task_rects,
             text,
             theme,
             panel,
@@ -1252,6 +1618,8 @@ impl Shell {
                         tray: &*tray,
                         tray_icons: &tray_icons,
                         anchors: &mut *anchors,
+                        keyboard: touch_there.then_some(keyboard),
+                        task_rects: &mut *task_rects,
                     },
                     &mut actions,
                     &mut toggle,
@@ -1287,8 +1655,7 @@ impl Shell {
             })
             .collect();
         if !gone.is_empty() {
-            self.toasts.retain(|t| !gone.contains(&t.note.id));
-            self.layout_toasts();
+            self.drop_toasts(|t| gone.contains(&t.note.id));
         }
         if let Some(t) = toggle {
             match t {
@@ -1309,6 +1676,11 @@ impl Shell {
             )
         }) {
             self.close_menu();
+        }
+        if self.menu_new {
+            // Its first picture took a moment: it moves from now on.
+            self.menu_new = false;
+            self.menu_opened = self.animate.then(Instant::now);
         }
         actions
     }
@@ -1350,6 +1722,10 @@ pub struct PanelStatus<'a> {
     pub tray: &'a [crate::tray::TrayItem],
     pub tray_icons: &'a [Option<Arc<Image>>],
     pub anchors: &'a mut HashMap<Menu, f32>,
+    /// The keyboard button, if there is one: is the keyboard up?
+    pub keyboard: Option<bool>,
+    /// Filled with where the task buttons are.
+    pub task_rects: &'a mut Vec<Rect>,
 }
 
 /// A panel button: highlighted when its menu is open or hovered.
@@ -1409,7 +1785,7 @@ fn draw_panel(
         let mut rects = Vec::new();
         for i in 0..ps.ws.count {
             let cur = i == ps.ws.current;
-            let ww = if cur { 22.0 } else { 8.0 };
+            let ww = ui.glide(&format!("ws{i}"), if cur { 22.0 } else { 8.0 });
             rects.push((i, Rect::new(wx, h / 2.0 - 4.0, ww, 8.0)));
             wx += ww + 6.0;
         }
@@ -1568,8 +1944,20 @@ fn draw_panel(
         );
     }
 
-    // Tray icons.
     let mut tx = sb.x - space::XS;
+    if let Some(up) = ps.keyboard {
+        let r = Rect::new(tx - 40.0, by, 40.0, size::CONTROL);
+        if panel_button(ui, clicks, r, up) {
+            actions.push(Action::Keyboard);
+        }
+        ui.glyph(
+            Glyph::Keyboard,
+            r.center(20.0, 20.0),
+            if up { t.accent } else { t.text },
+        );
+        tx = r.x;
+    }
+    // Tray icons.
     for (i, item) in ps.tray.iter().enumerate() {
         let r = Rect::new(tx - 34.0, by, 34.0, size::CONTROL);
         if r.x < x0 + 120.0 {
@@ -1607,8 +1995,12 @@ fn draw_panel(
 
     // Task buttons
     let avail = (clock_left - x0).max(0.0);
+    ps.task_rects.clear();
     if !tasks.is_empty() {
         let bw = (avail / tasks.len() as f32).min(if dock { 48. } else { 200. });
+        let bw = ui.glide("task width", bw);
+        // The mark under the active one moves from button to button.
+        let active = tasks.iter().position(|t| t.active);
         if dock {
             let width = bw * tasks.len() as f32;
             x0 = ((w - width) / 2.).min(clock_left - width).max(x0);
@@ -1618,18 +2010,19 @@ fn draw_panel(
             if r.w < 28.0 {
                 break;
             }
-            let hovered = clicks.hovered(r);
-            if task.active {
-                ui.fill(r, radius::M, t.surface_active);
-            } else if hovered {
-                ui.fill(r, radius::M, t.surface_hover);
+            ps.task_rects.push(r);
+            let lit = if task.active { 1.0 } else { 0.0 };
+            let lit = ui.glide(&format!("task{i}"), lit);
+            let hovered = clicks.hovered(r) && !task.active;
+            let hover = ui.glide(&format!("task{i} hover"), if hovered { 1.0 } else { 0.0 });
+            for (p, c) in [(hover, t.surface_hover), (lit, t.surface_active)] {
+                if p > 0.0 {
+                    ui.fill(r, radius::M, c.with_alpha((c.a as f32 * p) as u8));
+                }
             }
-            if task.active {
-                ui.fill(
-                    Rect::new(r.x + r.w / 2.0 - 8.0, r.bottom() - 3.0, 16.0, 2.0),
-                    1.0,
-                    t.accent,
-                );
+            if active == Some(i) {
+                let x = ui.glide("active task", r.x + r.w / 2.0 - 8.0);
+                ui.fill(Rect::new(x, r.bottom() - 3.0, 16.0, 2.0), 1.0, t.accent);
             }
             let color = if task.minimized {
                 t.text_faint
@@ -1722,6 +2115,10 @@ fn draw_launcher(
     actions: &mut Vec<Action>,
     toggle: &mut Option<Option<Menu>>,
 ) {
+    // A tap beside the field doesn't take the keyboard from it.
+    if ui.mem.focus.is_none() {
+        ui.mem.focus = Some(ferrite_ui::ui::id("Search"));
+    }
     let t = ui.theme.clone();
     popup_background(ui, radius::XL, t.border.mix(t.text, 0.06));
     let apps: Vec<AppEntry> = apps
@@ -2503,16 +2900,24 @@ fn draw_lock(
     password: &mut String,
     error: &Option<String>,
     busy: bool,
+    // How much of the bottom is under the on-screen keyboard.
+    covered: f32,
     submit: &mut bool,
 ) {
+    // A tap beside the field doesn't take the keyboard from it.
+    if ui.mem.focus.is_none() {
+        ui.mem.focus = Some(ferrite_ui::ui::id("Password"));
+    }
     let t = ui.theme.clone();
     let w = ui.width();
     let h = ui.area.h;
     if let Some(img) = backdrop {
         ui.image(img, Rect::new(0.0, 0.0, w, h));
     }
+    let covered = ui.glide("covered", covered);
+    let h = h - covered;
     let (cw, ch) = ui.measure(clock, text::DISPLAY, FontWeight::Light);
-    let top = (h * 0.14).max(30.0);
+    let top = (h * 0.14).max(if covered > 0.0 { 12.0 } else { 30.0 });
     ui.draw_text(
         clock,
         (w - cw) / 2.0,
@@ -2534,7 +2939,10 @@ fn draw_lock(
     let col_w = 300.0;
     let col = Rect::new(
         (w - col_w) / 2.0,
-        (h * 0.52).max(top + ch + 80.0),
+        (h * 0.52)
+            .max(top + ch + 80.0)
+            // The password field stays in sight, whatever it covers.
+            .min((h - 190.0).max(if covered > 0.0 { 0.0 } else { top + ch + 80.0 })),
         col_w,
         240.0,
     );
@@ -2782,6 +3190,8 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
                 tray: &[],
                 tray_icons: &[],
                 anchors: &mut anchors,
+                keyboard: None,
+                task_rects: &mut Vec::new(),
             },
             &mut Vec::new(),
             &mut None,
@@ -2920,6 +3330,8 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
                 tray: &[],
                 tray_icons: &[],
                 anchors: &mut anchors,
+                keyboard: None,
+                task_rects: &mut Vec::new(),
             },
             &mut Vec::new(),
             &mut None,
@@ -2956,10 +3368,20 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
             &mut pw_text,
             &err,
             false,
+            0.0,
             &mut false,
         )
     });
     save(&lock, "lock.png")?;
+
+    // The on-screen keyboard, as it is and with Shift.
+    for (shift, name) in [(false, "keyboard.png"), (true, "keyboard-shift.png")] {
+        let layout = &cfg.input.keyboard_layout;
+        let (px, kw, kh) = crate::osk::picture(layout, shift, w, h, &theme);
+        let size = tiny_skia::IntSize::from_wh(kw as u32, kh as u32).ok_or("keyboard size")?;
+        let pix = tiny_skia::Pixmap::from_vec(px, size).ok_or("keyboard pixels")?;
+        save(&pix, name)?;
+    }
 
     // Quick settings, the calendar and the volume indicator.
     for (menu, name) in [(Menu::Quick, "quick.png"), (Menu::Calendar, "calendar.png")] {
@@ -2985,6 +3407,8 @@ pub fn screenshots(dir: &std::path::Path) -> Result<(), String> {
                     tray: &[],
                     tray_icons: &[],
                     anchors: &mut anchors,
+                    keyboard: None,
+                    task_rects: &mut Vec::new(),
                 },
                 &mut Vec::new(),
                 &mut None,

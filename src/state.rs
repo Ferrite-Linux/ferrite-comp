@@ -145,8 +145,20 @@ pub struct Ferrite {
     /// The window last focused on each workspace.
     pub ws_focus: Vec<Option<Window>>,
     pub overview: Option<crate::workspaces::Overview>,
+    /// The overview going away again.
+    pub overview_out: Option<crate::workspaces::Overview>,
+    /// Windows that just closed, minimized or left with their workspace.
+    pub ghosts: Vec<crate::anim::Ghost>,
     /// Where a dragged window would snap to.
     pub snap_preview: Option<Rectangle<i32, Logical>>,
+    /// What it grows from, and since when.
+    pub snap_since: Option<(Rectangle<f64, Logical>, Instant)>,
+    /// Focused text fields in apps.
+    pub text_inputs: crate::text_input::TextInputs,
+    /// The on-screen keyboard, once it was needed.
+    pub osk: Option<crate::osk::Osk>,
+    /// The last tap on an app, by a finger or the pen.
+    pub last_tap: Option<(Instant, Point<f64, Logical>)>,
     /// Night light as applied: the temperature, or None when off.
     pub night_applied: Option<u32>,
     /// Night light couldn't use the display's colour tables: tint instead.
@@ -196,6 +208,7 @@ impl Ferrite {
             smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<Self>(
                 &dh,
             );
+        let text_inputs = crate::text_input::TextInputs::new(&dh);
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
         let xkb = XkbConfig {
@@ -273,7 +286,13 @@ impl Ferrite {
             workspace: 0,
             ws_focus: Vec::new(),
             overview: None,
+            overview_out: None,
+            ghosts: Vec::new(),
             snap_preview: None,
+            snap_since: None,
+            text_inputs,
+            osk: None,
+            last_tap: None,
             night_applied: None,
             night_overlay: None,
             restrictions: None,
@@ -355,6 +374,13 @@ impl Ferrite {
         let mut geo = self.space.output_geometry(&output)?;
         if self.desktop() && Some(&output) == self.output().as_ref() {
             geo.size.h -= crate::shell::PANEL_HEIGHT;
+        }
+        // The on-screen keyboard takes its part while it's up.
+        if self.desktop()
+            && let Some(k) = self.osk_rect()
+            && k.overlaps(geo)
+        {
+            geo.size.h = k.loc.y - geo.loc.y;
         }
         Some(geo)
     }

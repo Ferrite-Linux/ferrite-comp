@@ -173,6 +173,7 @@ impl Ferrite {
         if old.displays != self.config.displays {
             self.configure_outputs();
         }
+        self.osk_config_changed();
         // Titlebars are drawn with the theme: redraw them (all workspaces).
         for w in &self.windows {
             crate::wm::win_state(w).borrow_mut().titlebar = None;
@@ -195,6 +196,9 @@ impl Ferrite {
             return;
         }
         shell.lock_screen();
+        self.ghosts.clear();
+        self.overview = None;
+        self.overview_out = None;
         self.focus_before_lock = self.focused_window();
         self.grab = None;
         self.hover = None;

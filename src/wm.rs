@@ -105,8 +105,10 @@ pub struct WinState {
     pub workspace: usize,
     /// Filling half the screen.
     pub snapped: Option<crate::workspaces::Snap>,
-    /// When it opened, while its animation runs.
-    pub opened: Option<std::time::Instant>,
+    /// On its way to where it is (see anim.rs).
+    pub anim: Option<crate::anim::WinAnim>,
+    /// Not shown yet.
+    pub fresh: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -241,6 +243,7 @@ impl Ferrite {
 
     /// Ask a window for a new size.
     pub fn request_size(&mut self, w: &Window, size: Size<i32, Logical>) {
+        self.window_asked(w, size);
         if let Some(x) = w.x11_surface() {
             let loc = self.space.element_location(w).unwrap_or_default();
             let _ = x.configure(Rectangle::new(loc, size));
@@ -321,6 +324,7 @@ impl Ferrite {
         let Some(loc) = self.space.element_location(&window) else {
             return;
         };
+        self.osk_forget_window(&window);
         self.grab = Some(Grab::Move {
             window,
             start_ptr: ptr,
@@ -397,9 +401,7 @@ impl Ferrite {
                 }
                 self.map_window(&window, loc, true);
                 let preview = self.edge_target(pos).map(|(_, r)| r);
-                if preview != self.snap_preview {
-                    self.snap_preview = preview;
-                }
+                self.set_snap_preview(preview, &window);
             }
             Grab::Resize {
                 window,
@@ -532,6 +534,8 @@ impl Ferrite {
         };
         let tb = if self.has_ssd(window) { TITLEBAR } else { 0 };
         win_state(window).borrow_mut().restore = Some(geo);
+        self.glide_window(window);
+        self.window_asked(window, (work.size.w, work.size.h - tb).into());
         if let Some(x) = window.x11_surface() {
             let _ = x.set_maximized(true);
             let _ = x.configure(Rectangle::new(
@@ -556,6 +560,10 @@ impl Ferrite {
 
     pub fn unmaximize(&mut self, window: &Window, at: Option<Point<i32, Logical>>) {
         let restore = win_state(window).borrow_mut().restore.take();
+        self.glide_window(window);
+        if let Some(r) = restore {
+            self.window_asked(window, r.size);
+        }
         if let Some(x) = window.x11_surface() {
             let _ = x.set_maximized(false);
             if let Some(r) = restore {
@@ -582,6 +590,7 @@ impl Ferrite {
         if self.minimized.contains(window) {
             return;
         }
+        self.minimize_anim(window);
         win_state(window).borrow_mut().last_loc = self.space.element_location(window);
         self.space.unmap_elem(window);
         self.minimized.push(window.clone());
@@ -604,6 +613,7 @@ impl Ferrite {
                 .last_loc
                 .unwrap_or_else(|| (100, 100).into());
             self.map_window(window, loc, true);
+            self.unminimize_anim(window);
         }
         self.focus_window(Some(window.clone()));
     }
@@ -640,6 +650,13 @@ impl Ferrite {
 
     /// Where a new window goes: centered in the work area, cascading.
     pub fn place(&mut self, window: &Window) {
+        self.find_place(window);
+        if std::mem::take(&mut win_state(window).borrow_mut().fresh) {
+            self.open_anim(window);
+        }
+    }
+
+    fn find_place(&mut self, window: &Window) {
         let size = window.geometry().size;
         let pointer = self.seat.get_pointer().unwrap().current_location();
         let Some(work) = self.work_area_at(pointer) else {
@@ -662,6 +679,15 @@ impl Ferrite {
     /// The screens were turned or resized: windows that fill them, or a part,
     /// still do, and the others are within reach.
     pub fn refit_windows(&mut self) {
+        self.refit(false);
+    }
+
+    /// Only the windows that fill the screen or a part of it.
+    pub fn refit_tiled(&mut self) {
+        self.refit(true);
+    }
+
+    fn refit(&mut self, tiled_only: bool) {
         if !self.desktop() {
             return;
         }
@@ -696,6 +722,16 @@ impl Ferrite {
             } else {
                 snapped.map(|side| self.snap_rect(work, side))
             };
+            if to.is_none() && tiled_only {
+                // Stays where it is, and in its place in the pile.
+                if shown.is_some() {
+                    self.space.raise_element(&w, false);
+                }
+                continue;
+            }
+            if shown.is_some() {
+                self.glide_window(&w);
+            }
             let (to, size) = match to {
                 Some(r) if is_fullscreen(&w) => (r.loc, Some(r.size)),
                 Some(r) => (
